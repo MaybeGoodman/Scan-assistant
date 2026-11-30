@@ -25,6 +25,8 @@ python <skill-dir>/scripts/render_pdf_region.py input.pdf --page 3 --box 100 200
 
 依赖 `pypdfium2`、Pillow；所有脚本依赖列于技能内 `requirements.txt`，只按当前模式需要安装。脚本不是 OCR，不判断手写或水印。`pages.json` 的 `text_candidate` 只能辅助定位，不能直接作为最终正文：扫描 PDF 可能没有文本层，有文本层也可能错误、含手写识别或水印。
 
+用户已确认插图方式时，在正式逐页查看时同时记录 `figure_id`、原 PDF 页码和页面像素框 `source_bbox`，用 `crop_png.py` 从当前完整页面 PNG 一次裁出原尺寸图件。确认方式尚未明确时，轻量预扫描只记有无插图，正式读取仍用默认 200 DPI 整页及按需局部放大。保存的原图裁片和后续初审候选均以原尺寸对照。
+
 逐页查看 PNG，先执行 [主体内容筛选](main-content.md)，再依原有印刷体规则提取。按页序处理，页内双栏先左后右。临时记录已处理页、被过滤元素和不确定片段，供复核，不塞入最终 Word。加密或损坏 PDF 无法读取时说明具体障碍，不跳过页面假装完成。
 
 ### 长 PDF 分批与续做
@@ -39,7 +41,7 @@ python <skill-dir>/scripts/pdf_batches.py merge work/progress.json --output work
 ```
 
 1. `init` 按页序切分批次（默认每批 5 页，最多 20）。
-2. 每批：查看该批页面 → 主体筛选和识别 → 写 `batch-NN.json`（`{"batch":N,"pages":[...],"blocks":[...],"figures":[...]}`）→ `commit`。`blocks` 与候选 JSON 结构相同，可带 selection；`figures` 与 `figure_task.figures` 单项结构相同，`source_page` 为原页码，本批无插图时省略。需要题目索引时，批次文件可带 `questions`、`materials`（结构见题目结构规则）；跨批的大题可在任一批声明，也可在多批重复声明，但同一 `question_id`／`material_id` 的声明必须完全一致。
+2. 每批：查看该批页面 → 主体筛选和识别 → 写 `batch-NN.json`（`{"batch":N,"pages":[...],"blocks":[...],"figures":[...]}`）→ `commit`。`blocks` 与候选 JSON 结构相同，可带 selection；`figures` 与 `figure_task.figures` 单项结构相同，`source_page` 为原页码，本批无插图时省略。需要题目索引时，批次文件可带 `questions`、`materials`（结构见题目结构规则）；跨批未闭合的题目、材料、图组放入 `handoff.open`，每项写 `kind`（`question`、`material` 或 `figure_group`）、`id`、`block_ids`、最多 500 字的 `tail_context`。题目或材料完整闭合后只在该批写入 `questions` 或 `materials`，引用此前和当批全部相关块。图组在拥有完整合成图记录的批次用 `handoff.closed_figure_groups` 登记。用 `handoff.pending_reviews` 更新待复核编号。旧批次允许原来格式，重复声明须一致。
 3. 每次 commit 后看输出的 `complete`；只要为 false 就继续 `next_batch`，不得只处理前几页就输出结果。
 4. 全部完成后 `merge` 得到 candidates.json；有插图时自动生成 `scan_complete:true` 的 `figure_task`。批次带题目索引时，`questions`、`materials` 按稳定 ID 合并保留，未声明 `source_spans` 的题目自动补记各块所在批次和原页；声明不一致时 merge 报错并指出批次；引用的块不在任何批次中（缺页或被页范围切断）时写入 `index_check`，该题在复核前只能交付草稿，也不能用于生成同类题。再进入 SKILL.md 中的导出流程。
 
@@ -47,7 +49,7 @@ block id 使用 `p<页码>-<序号>`，如 `p3-1`，合并时 id 冲突会报错
 
 `merge` 会在 candidates.json 中写入 `provenance`（进度文件哈希、源 PDF 哈希、所选页）；`pipeline.py run --source <原 PDF>` 据此核对：超过 5 页的 PDF 没有完整分批来源时拒绝运行，进度文件被改动、批次未完成或源文件不符也会拒绝。provenance 只用于核对，不进入导出正文。
 
-会话中断后继续时，先运行 `status`（或 `pipeline.py resume <工作目录>` 一次列出全部流水线运行、PDF 批次和同类题生成台账），从 `next_batch` 继续，不重做已完成批次。工作目录在本次会话不可访问时，说明需要重新处理，不假装续做。
+会话中断后继续时，先运行 `status`（或 `pipeline.py resume <工作目录>` 一次列出全部流水线运行、PDF 批次和同类题生成台账），从 `handoff_summary.next_pages` 继续。看 `committed_questions`、`open` 和 `pending_reviews`，复用已提交的内容及裁片。工作目录在本次会话不可访问时，说明需要重新处理，不假装续做。
 
 ## 去干扰并恢复语句
 
@@ -61,10 +63,12 @@ block id 使用 `p<页码>-<序号>`，如 `p3-1`，合并时 id 冲突会报错
 
 图片授权与 Word 授权独立：已明确 Word 的任务不重复确认格式，图片回答是不能自动视为需要 Word；图片处理失败也不撤销已完成文字及 Word 输出选择。
 
-确认用户需要 Word 后执行：
+优先使用流水线。可先用 `pipeline.py preflight candidates.json --source input.pdf --format docx` 核对本地依赖、源文件页数和批次来源，再用 SKILL.md 的 `pipeline.py run` 一次串起导出、结构审计和页级渲染停靠。手动执行时按以下顺序：
 
 ```text
 python <skill-dir>/scripts/export_docx.py reviewed.json --output result.docx --report work/result.review.json --word-confirmed
+python <skill-dir>/scripts/docx_audit.py result.docx --against reviewed.json --original
+python <skill-dir>/scripts/docx_render_review.py result.docx --ledger work/result.render-review.json --template work/pages.template.json
 ```
 
 `--word-confirmed` 只用于记录已得到的用户选择，不得替代真实确认。导出器需要 `python-docx`、Pillow、`lxml`；数学转换另需 `latex2mathml`。保留可编辑文字、原生 Word 表格及嵌入图片，不用整页扫描图代替正文。数学公式经 LaTeX 转换为原生可编辑 OMML；化学表达式默认直接显示，规则见表达式规则中的化学一节；用户明确要求时可传 `--chemistry-format source` 保留源码。二者均不能用图片替代。原题版与学生版用 `--output-mode original|student` 区分，交付状态（正式或草稿）见 [题目结构与输出模式](questions.md)。
@@ -73,6 +77,8 @@ python <skill-dir>/scripts/export_docx.py reviewed.json --output result.docx --r
 
 默认单栏、清楚的中文字体与适当页边距，不逐页强制复制原 PDF 分页，不添加封面、目录、总结或源文件不存在的标题。必要的分页按阅读与表格完整性调整。用户要求具体模板时优先遵循。
 
-打开生成文件核对段落顺序、表格合并、空白格、公式、插图及页覆盖。用宿主可用的 DOCX 渲染器逐页检查，修复溢出、遮挡、缺字和不合理断页后交付。若缺少渲染器，至少重新读取 DOCX 内容和结构，明确说明未完成视觉验证，不宣称排版已验证。清理规则针对输出文档，不修改原 PDF。
+原题版审计用 `--original`，学生版省略。固定回归可用 `--baseline-docx` 或 `--baseline-signature`；`--dump-signature` 写出基准签名。审计逐块核对空白、可编辑公式、表格网格、图件尺寸、裁剪、旋转和定位。
+
+默认在 Windows 用 Word，在其他平台用可用的 LibreOffice。复核者查看全部首次生成的 200 DPI 整页 PNG，核对题序、公式、表格、图片、遮挡和断页，按页填模板后提交。修订时给 `--previous` 前次页级台账，只有同环境下 RGB 像素、分页衔接均一致及此前宿主已通过的页才可免看。 `--renderer pdf` 可检查已有 PDF 的页面像素和视觉复核记录。Microsoft Word 缺失或不可调用时，Word 渲染报告 `BLOCKED`，保留单独的结构审计结果。
 
 交付最终 `.docx` 下载链接，不附整份 JSON、OCR 日志或页面 PNG，除非用户要求。交付状态为 `draft` 时，链接旁用一句话说明这是待复核草稿及待复核的位置。没有文件生成能力时说明限制，不改成交付 HTML 冒充 Word。

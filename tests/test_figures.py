@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 SCRIPTS=Path(__file__).resolve().parents[1]/'plugins/image-print-extractor/skills/image-print-extractor/scripts'
 sys.path.insert(0,str(SCRIPTS))
 from figure_drawing import CHECKS, check_black_white, render, safe_svg, sha256, validate_scene
-from figure_workflow import complete, generate, plan, text_document
+from figure_workflow import ReviewSubmissionError, complete, generate, plan, text_document
 from export_page import export
 from export_docx import export_docx
 
@@ -199,21 +199,43 @@ class FigureFlowTests(unittest.TestCase):
         self.assertEqual(ledger['status'],'awaiting_validation')
 
     def test_hash_or_critical_check_mismatch_cannot_pass(self):
-        for changes in ({'png_sha256':'0'*64},{'source_sha256':'0'*64},
-                        {'checks':{**dict.fromkeys(CHECKS,True),'connections':False},'status':'minor_issue'},
-                        {'checks':{}},{'status':'unreliable'}):
-            with self.subTest(changes=changes),tempfile.TemporaryDirectory() as temp:
-                root=Path(temp);doc=document(root)
-                ledger=generate(doc,root,root/'images',mode='redraw')
-                result,finished=complete(ledger,reviews(ledger,**changes),root)
-                self.assertFalse(finished['records'][0]['validated'])
-                self.assertEqual(sum(b['type']=='image' for b in result['blocks']),0)
+        for changes in ({'png_sha256': '0'*64}, {'source_sha256': '0'*64},
+                        {'checks': {**dict.fromkeys(CHECKS, True), 'connections': False}, 'status': 'minor_issue'},
+                        {'checks': {}}):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                ledger = generate(document(root), root, root/'images', mode='redraw')
+                with self.assertRaises(ReviewSubmissionError) as caught:
+                    complete(ledger, reviews(ledger, **changes), root)
+                self.assertEqual(caught.exception.payload()['kind'], 'invalid_review')
+                self.assertEqual(caught.exception.errors[0]['figure_id'], 'f1')
+                self.assertIsNone(caught.exception.ledger)
+                self.assertEqual(ledger['records'][0]['state'], 'awaiting_validation')
+                self.assertEqual(len(ledger['records'][0]['attempts']), 1)
+                result, _ = complete(ledger, reviews(ledger), root)
+                self.assertEqual(sum(block['type'] == 'image' for block in result['blocks']), 1)
+
+    def test_unreliable_is_a_quality_failure(self):
+        ledger = self.generated()
+        result, finished = complete(ledger, reviews(ledger, 'unreliable'), self.root)
+        self.assertEqual(finished['records'][0]['state'], 'failed')
+        self.assertIn('无法可靠重绘', result['blocks'][1]['text'])
 
     def test_candidate_or_original_mutation_invalidates_receipt(self):
-        ledger=self.generated();r=reviews(ledger)
-        (self.root/ledger['records'][0]['attempts'][0]['png_path']).write_bytes(b'changed')
-        result,_=complete(ledger,r,self.root)
-        self.assertIn('无法可靠重绘',result['blocks'][1]['text'])
+        ledger = self.generated()
+        row = reviews(ledger)
+        path = self.root / ledger['records'][0]['attempts'][0]['png_path']
+        original = path.read_bytes()
+        path.write_bytes(b'changed')
+        with self.assertRaises(ReviewSubmissionError) as caught:
+            complete(ledger, row, self.root)
+        self.assertEqual(caught.exception.payload()['kind'], 'evidence_changed')
+        invalidated = caught.exception.ledger
+        self.assertFalse(invalidated['records'][0].get('failed'))
+        self.assertEqual(invalidated['records'][0]['attempts'][0]['validation_status'], 'evidence_changed')
+        path.write_bytes(original)
+        result, _ = complete(invalidated, row, self.root)
+        self.assertEqual(sum(b['type'] == 'image' for b in result['blocks']), 1)
 
     def test_preserve_requires_explicit_choice_and_keeps_original_bytes(self):
         ledger=generate(self.doc,self.root,self.root/'images',response='不用重绘，原图保留')

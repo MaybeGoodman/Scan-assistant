@@ -742,6 +742,7 @@ def compose_group_tiles(tiles, output_png, *, output_svg=None, layout=None, font
     canvas = Image.new('RGB', (total_w, total_h), 'white')
     draw = ImageDraw.Draw(canvas)
     regions = {}
+    font_fallback = False
 
     y_cursor = padding
     for r in range(rows):
@@ -757,7 +758,8 @@ def compose_group_tiles(tiles, output_png, *, output_svg=None, layout=None, font
             regions[t['subfigure_id']] = [tile_x, tile_y, t['w'], t['h']]
             if caption_h and t.get('label'):
                 lbl = str(t['label'])
-                font, _ = pick_font(30, lbl, font_path=font_path, style='upright')
+                font, fallback_font = pick_font(30, lbl, font_path=font_path, style='upright')
+                font_fallback |= fallback_font
                 bbox = draw.textbbox((0, 0), lbl, font=font)
                 tw = bbox[2] - bbox[0]
                 cx = x_cursor + (col_w[c] - tw) // 2
@@ -776,6 +778,8 @@ def compose_group_tiles(tiles, output_png, *, output_svg=None, layout=None, font
     created = []
     result = {'size': [total_w, total_h], 'subfigure_regions': regions,
               'contains_original_fallback': has_original_fallback}
+    if font_fallback:
+        result['font_fallback'] = True
     try:
         with output_png.open('xb') as stream:
             created.append(output_png)

@@ -185,3 +185,11 @@ Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确�
 - **局部返修**：对已完成运行执行 `pipeline.py repair --state <state> --run-id <新run-id> --target <fid[:subid]> --drawing <target>=<文件> [--fact-correction <文件>] --output <新输出>`。未修改分区直接复用原渲染产物（不重生成），重新合成时自动执行 `verify_unchanged_regions` 验证未修改分区像素完全一致；被修改分区在新任务版本中重新获得最多 2 次生成预算。外观返修锁定原 `understanding`；事实纠正须提供 `reason`、`evidence` 与 `updates` 并递增 `fact_version`。
 - **打印可读性基准**：单图按约 80 mm、多子图按约 150 mm 等效打印宽度核验数字/文字/上下标、刻度、端子连线及白底黑线清晰度；可用 `figure_drawing.check_print_readability` 辅助检查标注字高与重叠，但不替代真实原图与 Word 嵌入视觉核验。
 
+
+## 分批复核、复用与局部返修
+
+- 首次复核逐项比较原尺寸 `source`、候选 `png` 及结构化 `svg`。可以按当前模板分批提交。已验收且文件哈希未变的行留在台账，后续仅看待审项。
+- `invalid_review` 表示填报错误，按具体图号、字段和 `allowed_statuses` 修正。同一 `attempt` 和原候选文件继续有效。字体降级最高为 `minor_issue`，要先回看原图并确认全部关键项通过。此规则适用于单图、子图和合成图。
+- `evidence_changed` 表示证据文件缺失或异动。恢复原登记字节后重新核验，或新开运行并用 `--reuse-from` 复用无关的通过项。受影响图件、依赖它的合成图及 Word 交付须重新核验。
+- 对 `needs_retry` 中的合成图，可提交 `{"layout": {...}}`，也可指定待修的子图绘图文件。修订后仅复核真正重新生成的子图和变化的父图。同一次修订中的 `unreliable` 或用完重试机会的图在 `failed_figures` 单列。
+- 跨轮传入 `pipeline.py run --reuse-from <state 或 ledger>`，或给 `figure_workflow.py generate` 相同选项。单图、子图、合成图和允许保留的原图以通过的实际字节复用。台账分别列出 `reused_figures` 和 `redrawn_figures`。

@@ -16,7 +16,7 @@ from test_components import circuit, understanding  # noqa: E402
 import figure_drawing  # noqa: E402
 from figure_drawing import FONT_DIR, auto_style, label_runs, layout_label, pick_font, render, safe_svg  # noqa: E402
 from figure_components import CIRCUIT_STROKE, PIVOT_R, expand_scene  # noqa: E402
-from figure_workflow import complete, generate, review_template  # noqa: E402
+from figure_workflow import ReviewSubmissionError, complete, generate, review_template  # noqa: E402
 
 
 def part(elements, name):
@@ -98,9 +98,14 @@ class LabelTypographyTests(unittest.TestCase):
         row = review_template(ledger)['reviews'][0]
         self.assertTrue(row['font_fallback'])
         self.assertTrue(any('font_fallback' in note for note in row['notes']))
-        _, rejected = complete(ledger, reviews(ledger, 'pass'), self.root)
-        self.assertEqual(rejected['records'][0]['state'], 'failed')
-        self.assertIn('font_fallback', rejected['records'][0]['reason'])
+        with self.assertRaises(ReviewSubmissionError) as rejected:
+            complete(ledger, reviews(ledger, 'pass'), self.root)
+        issue = rejected.exception.errors[0]
+        self.assertEqual(issue['field'], 'status')
+        self.assertEqual(issue['allowed_statuses'], ['minor_issue', 'major_issue', 'unreliable'])
+        self.assertIn('font_fallback', issue['reason'])
+        self.assertEqual(ledger['records'][0]['state'], 'awaiting_validation')
+        self.assertEqual(ledger['records'][0]['attempts'][0]['attempt'], 1)
         result, done = complete(ledger, reviews(ledger, 'minor_issue'), self.root)
         self.assertEqual(done['status'], 'completed')
         image = next(b for b in result['blocks'] if b.get('type') == 'image')
