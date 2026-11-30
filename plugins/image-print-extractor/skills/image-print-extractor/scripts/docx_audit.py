@@ -9,14 +9,21 @@ marks and OMML structure (fractions, powers, radicals, reaction conditions), plu
 picture bytes when the JSON's location is known.
 """
 import argparse
+from copy import deepcopy
+from fractions import Fraction
+from itertools import zip_longest
+from hashlib import sha256
+from io import BytesIO
+import posixpath
 import json
 import re
 import sys
 import tempfile
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
+from urllib.parse import unquote, urlsplit
 from lxml import etree
-from _common import ANSWER_LABEL
+from _common import ANSWER_LABEL, read_json, write_new
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 M = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
@@ -91,141 +98,364 @@ def audit(path, forbidden=(), *, student=True):
 
 IMAGE_TOKEN = '⟦图⟧'
 R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+V = 'urn:schemas-microsoft-com:vml'
+NS.update(r=R, a=A, v=V)
+WORD_VALUE = f'{{{W}}}val'
+QUESTION_START = re.compile(r'^\s*([0-9０-９]{1,3})[.．、)）](?![0-9０-９])')
 
 
 def _local(tag):
     return tag.rsplit('}', 1)[-1]
 
 
-def _math_signature(element):
-    """Structure + text of an OMML subtree: f/num/den, sSup/sup, rad, nary, limits, accents."""
-    parts = []
-    # Meaningful settings inside *Pr elements (fraction bar, delimiter/accent characters, hidden
-    # radical degree, limit placement); all other formatting is ignored.
-    semantic = {'chr', 'begChr', 'endChr', 'sepChr', 'type', 'degHide', 'pos', 'limLoc'}
+def _tree(node):
+    """Canonical XML tree with explicit child boundaries and no indentation-only tails."""
+    text = node.text
+    if text is not None and not text.strip() and _local(node.tag) not in {'t', 'instrText', 'delText'}:
+        text = None
+    return [_local(node.tag), dict(node.attrib), text,
+            [_tree(child) for child in node if isinstance(child.tag, str)]]
 
-    def visit(item, in_properties):
-        name = _local(item.tag)
-        if name == 'rPr' and item.tag.startswith('{%s}' % W):
-            return  # Word run formatting inside math.
-        properties = in_properties or name.endswith('Pr')
-        if name == 't':
-            parts.append('t:' + (item.text or ''))
-        elif name in semantic:
-            parts.append(f'{name}={item.get("{%s}val" % M)}')
-        elif not properties and name != 'r':
-            parts.append(name)
-        for child in item:
-            visit(child, properties)
-    visit(element, False)
-    return 'M[' + ' '.join(parts) + ']'
+
+def _math_signature(element):
+    return _tree(element)
+
+
+def _run_marks(run):
+    props = run.find('w:rPr', NS)
+    if props is None:
+        return {}
+    names = {'vertAlign', 'u', 'em', 'i', 'iCs', 'b', 'bCs', 'strike', 'dstrike', 'position',
+             'rFonts', 'rStyle', 'vanish'}
+    marks = {}
+    for prop in props:
+        name = _local(prop.tag)
+        if name not in names:
+            continue
+        value = prop.get(WORD_VALUE, 'true')
+        if name in {'i', 'iCs', 'b', 'bCs', 'strike', 'dstrike', 'vanish', 'u', 'em'}:
+            if value not in {'0', 'false', 'off', 'none'}:
+                marks[name] = True if value in {'1', 'true', 'on'} else value
+        else:
+            marks[name] = dict(prop.attrib)
+    return marks
 
 
 def paragraph_tokens(paragraph):
-    """Visible content of one w:p in order: text with sub/superscript marks, OMML, pictures."""
+    """Ordered rich text, whitespace, OMML subtrees and picture locations for one paragraph."""
     tokens = []
-    for child in paragraph.iter():
-        name = _local(child.tag)
-        if child.tag in {'{%s}oMath' % M, '{%s}oMathPara' % M}:
-            parent = child.getparent()
-            if parent is not None and parent.tag == '{%s}oMathPara' % M:
-                continue  # Counted through its oMathPara.
-            tokens.append(_math_signature(child))
-        elif child.tag == '{%s}t' % W:
-            if next((a for a in child.iterancestors() if a.tag.startswith('{%s}' % M)), None) is not None:
-                continue  # OMML text is part of the math signature.
-            run = child.getparent()
-            align = run.find('w:rPr/w:vertAlign', NS)
-            mark = align.get('{%s}val' % W) if align is not None else ''
-            u = run.find('w:rPr/w:u', NS)
-            underlined = u is not None and u.get('{%s}val' % W) not in {'none', 'false', '0'}
-            value = child.text or ''
-            if underlined:
-                mark = f'{mark}+underline' if mark else 'underline'
-                if value and not value.strip():
-                    tokens.append((mark, '_' * len(value)))
-                else:
-                    tokens.extend((mark, char) for char in value if not char.isspace())
+
+    def visit(node, marks):
+        name = _local(node.tag)
+        if node.tag in {f'{{{M}}}oMath', f'{{{M}}}oMathPara'}:
+            tokens.append({'math': _math_signature(node)})
+        elif name in {'drawing', 'pict'}:
+            tokens.append({'picture': True})
+        elif node.tag == f'{{{W}}}t':
+            text = node.text or ''
+            if text and tokens and tokens[-1].get('marks') == marks:
+                tokens[-1]['text'] += text
+            elif text:
+                tokens.append({'text': text, 'marks': marks})
+        elif name in {'tab', 'ptab', 'br', 'cr', 'noBreakHyphen', 'softHyphen', 'sym',
+                      'instrText', 'delText', 'fldChar', 'footnoteReference', 'endnoteReference'}:
+            tokens.append({'control': name, 'attrs': dict(node.attrib), 'text': node.text})
+        elif name not in {'pPr', 'rPr', 'lastRenderedPageBreak'}:
+            child_marks = _run_marks(node) if node.tag == f'{{{W}}}r' else marks
+            for child in node:
+                if isinstance(child.tag, str):
+                    visit(child, child_marks)
+
+    visit(paragraph, {})
+    return tokens
+
+
+def _grid_value(node, name, default):
+    element = node.find(name, NS)
+    return int(element.get(WORD_VALUE, default)) if element is not None else default
+
+
+def _table_signature(table):
+    widths = [int(col.get(f'{{{W}}}w', '0')) for col in table.findall('w:tblGrid/w:gridCol', NS)]
+    total = sum(widths)
+    active, cells, row_extents = {}, [], []
+    rows = table.findall('w:tr', NS)
+    for row, tr in enumerate(rows, 1):
+        col = 1 + _grid_value(tr, 'w:trPr/w:gridBefore', 0)
+        next_active = {}
+        for tc in tr.findall('w:tc', NS):
+            span = _grid_value(tc, 'w:tcPr/w:gridSpan', 1)
+            vm = tc.find('w:tcPr/w:vMerge', NS)
+            merge = vm.get(WORD_VALUE, 'continue') if vm is not None else None
+            content = [_block_signature(child) for child in tc if child.tag != f'{{{W}}}tcPr']
+            key = (col, span)
+            if merge == 'continue' and key in active:
+                cell = active[key]
+                cell['rowspan'] += 1
+                cell['continuations'].append(content)
             else:
-                tokens.extend((mark, char) for char in value if not char.isspace())
-        elif name == 'drawing':
-            tokens.append(IMAGE_TOKEN)
-    merged, text = [], []
-    for token in tokens:  # Collapse consecutive characters with the same baseline mark.
-        if isinstance(token, tuple):
-            if text and text[-1][0] == token[0]:
-                text[-1] = (token[0], text[-1][1] + token[1])
-            else:
-                text.append(token)
+                cell = {'row': row, 'col': col, 'rowspan': 1, 'colspan': span, 'merge': merge,
+                        'content': content, 'continuations': []}
+                cells.append(cell)
+            if merge is not None:
+                next_active[key] = cell
+            col += span
+        row_extents.append(col - 1 + _grid_value(tr, 'w:trPr/w:gridAfter', 0))
+        active = next_active
+    return {'kind': 'table', 'rows': len(rows), 'cols': max([len(widths), *row_extents]),
+            'row_extents': row_extents,
+            'width_ratios': [str(Fraction(width, total)) if total else '0' for width in widths],
+            'cells': cells}
+
+
+def _block_signature(node):
+    kind = _local(node.tag)
+    if kind == 'p':
+        return {'kind': 'paragraph', 'tokens': paragraph_tokens(node)}
+    if kind == 'tbl':
+        return _table_signature(node)
+    if kind == 'sectPr':
+        # Store section layout separately from dynamic header/footer relationship IDs.
+        return {'kind': 'section', 'layout': [_tree(child) for child in node
+                                              if _local(child.tag) not in {'headerReference', 'footerReference'}]}
+    if kind in {'oMath', 'oMathPara'}:
+        return {'kind': 'math', 'formula': _math_signature(node)}
+    return {'kind': kind, 'xml': _tree(node)}
+
+
+def _json_digest(value):
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return sha256(data.encode('utf-8')).hexdigest()
+
+
+def _attributes(node, xpath):
+    return [dict(child.attrib) for child in node.xpath(xpath, namespaces=NS)]
+
+
+def _drawing_layout(node):
+    anchors = node.xpath('./wp:inline | ./wp:anchor', namespaces=NS)
+    frames = [
+        {'kind': _local(anchor.tag), 'attrs': dict(anchor.attrib),
+         'placement': [_tree(child) for child in anchor
+                       if _local(child.tag) not in {'docPr', 'cNvGraphicFramePr', 'graphic'}]}
+        for anchor in anchors
+    ]
+    transforms = []
+    for transform in node.xpath('.//a:xfrm', namespaces=NS):
+        attrs = dict(transform.attrib)
+        attrs['rot'] = int(attrs.get('rot', 0))
+        for axis in ('flipH', 'flipV'):
+            attrs[axis] = attrs.get(axis) in ('1', 'true')
+        transforms.append({'attrs': attrs, 'children': [_tree(child) for child in transform]})
+    crops = [{key: int(rect.get(key, 0)) for key in ('l', 't', 'r', 'b')}
+             for rect in node.xpath('.//a:srcRect', namespaces=NS)]
+    return {'anchors': frames, 'shape_extents': _attributes(node, './/a:xfrm/a:ext'),
+            'transforms': transforms, 'crops': crops or [dict.fromkeys(('l', 't', 'r', 'b'), 0)],
+            'vml_shapes': [{key: value for key, value in item.attrib.items() if key != 'id'}
+                           for item in node.xpath('.//v:shape | .//v:rect', namespaces=NS)],
+            'alt': [{key: item.get(key, '') for key in ('title', 'descr')}
+                    for item in node.xpath('.//wp:docPr', namespaces=NS)]}
+
+
+def _embedded_image(blip, rels, parts, source_part):
+    from PIL import Image
+
+    embed = blip.get(f'{{{R}}}embed') or blip.get(f'{{{R}}}id')
+    if blip.get(f'{{{R}}}link') or blip.get('src'):
+        raise ValueError('external image link')
+    if not embed or embed not in rels:
+        raise ValueError(f'image relationship ID missing: {embed!r}')
+    target, mode, kind = rels[embed]
+    uri = urlsplit(target or '')
+    if mode == 'External' or uri.scheme or uri.netloc:
+        raise ValueError(f'external image relationship {embed}')
+    if not kind.endswith('/image'):
+        raise ValueError(f'{embed} is not an image relationship')
+    path = unquote(uri.path)
+    resolved = posixpath.normpath(path.lstrip('/') if path.startswith('/') else
+                                  posixpath.join(posixpath.dirname(source_part), path))
+    if resolved not in parts:
+        raise ValueError(f'embedded image target missing for {embed}: {resolved}')
+    raw = parts[resolved]
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            image.load()
+            size = list(image.size)
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(f'embedded image cannot be decoded: {resolved}') from exc
+    return {'sha256': sha256(raw).hexdigest(), 'pixels': size,
+            'vml_crop': {key: blip.get(key, '0') for key in ('cropleft', 'croptop', 'cropright', 'cropbottom')}
+            if blip.tag == f'{{{V}}}imagedata' else None}, raw
+
+
+def _relationships(part, parts):
+    folder, name = posixpath.split(part)
+    rel_part = f'{folder}/_rels/{name}.rels'
+    if rel_part not in parts:
+        return {}
+    root = etree.fromstring(parts[rel_part], PARSER)
+    return {rel.get('Id'): (rel.get('Target'), rel.get('TargetMode'), rel.get('Type', '')) for rel in root}
+
+
+def _pictures(node, part, parts, context, problems, pictures, raw_images):
+    rels = _relationships(part, parts)
+    for drawing in node.xpath('descendant-or-self::w:drawing | descendant-or-self::w:pict', namespaces=NS):
+        items = drawing.xpath('.//a:blip | .//v:imagedata', namespaces=NS)
+        # Text boxes and other harmless non-picture shapes have no image relationship.
+        if not items and not drawing.xpath('.//*[local-name()="pic" or local-name()="blipFill"]', namespaces=NS):
             continue
-        merged += [f'{mark}:{value}' if mark else value for mark, value in text]
-        text = []
-        merged.append(token)
-    merged += [f'{mark}:{value}' if mark else value for mark, value in text]
-    return merged
+        picture = {**context, 'image': len(pictures) + 1, 'layout': _drawing_layout(drawing), 'assets': []}
+        pictures.append(picture)
+        location = _picture_location(picture)
+        if not items:
+            problems.append(f'{location}: missing image relationship')
+        for item in items:
+            try:
+                signature, raw = _embedded_image(item, rels, parts, part)
+                picture['assets'].append(signature)
+                raw_images.append(raw)
+            except ValueError as exc:
+                problems.append(f'{location}: {exc}')
+
+
+def _package_metadata(package, parts):
+    result = {'zip_timestamps': {item.filename: list(item.date_time) for item in package.infolist()}}
+    if 'docProps/core.xml' in parts:
+        root = etree.fromstring(parts['docProps/core.xml'], PARSER)
+        result['core_timestamps'] = {_local(node.tag): node.text for node in root
+                                     if _local(node.tag) in {'created', 'modified', 'lastPrinted'}}
+    return result
+
+
+def _document_signature(path):
+    with ZipFile(path) as package:
+        parts = {name: package.read(name) for name in package.namelist()}
+        metadata = _package_metadata(package, parts)
+
+    part = 'word/document.xml'
+    body = etree.fromstring(parts[part], PARSER).find('w:body', NS)
+    nodes = [node for node in body if isinstance(node.tag, str)]
+    blocks = [_block_signature(node) for node in nodes]
+    neighbors = [_json_digest(block) for block in blocks]
+    pictures, problems, raw_images = [], [], []
+    question = None
+    for index, (node, block) in enumerate(zip(nodes, blocks), 1):
+        if block['kind'] == 'paragraph':
+            match = QUESTION_START.match(''.join((token.get('text') or '') for token in block['tokens']))
+            if match:
+                question = match.group(1)
+        # Keep question context even for blank paragraphs, nested tables and anchored drawings.
+        block['question'] = question
+        _pictures(node, part, parts,
+                  {'part': part, 'block': index, 'question': question,
+                   'previous': neighbors[index - 2] if index > 1 else None,
+                   'next': neighbors[index] if index < len(nodes) else None},
+                  problems, pictures, raw_images)
+    auxiliary = {}
+    for name, raw in parts.items():
+        if re.fullmatch(r'word/(header|footer|footnotes|endnotes)\d*\.xml', name):
+            root = etree.fromstring(raw, PARSER)
+            auxiliary[name] = _tree(root)
+            _pictures(root, name, parts, {'part': name, 'block': None, 'question': None},
+                      problems, pictures, raw_images)
+    return ({'schema_version': 1, 'blocks': blocks, 'pictures': pictures,
+             'auxiliary': auxiliary, 'problems': problems, 'package_metadata': metadata}, raw_images)
+
+
+def document_signature(path):
+    """Ordered OOXML content and validated image relationships, independent of the exporter."""
+    return _document_signature(path)[0]
 
 
 def body_signature(path):
-    """[tokens per non-empty body paragraph] and the bytes of each picture in order."""
-    names, parts = read_parts(path)
-    document = etree.fromstring(parts['word/document.xml'], PARSER)
-    rels = {}
-    if 'word/_rels/document.xml.rels' in parts:
-        for rel in etree.fromstring(parts['word/_rels/document.xml.rels'], PARSER):
-            rels[rel.get('Id')] = 'word/' + rel.get('Target').lstrip('/').removeprefix('word/')
-    paragraphs_ = []
-    for paragraph in document.find('w:body', NS).iter('{%s}p' % W):
-        tokens = paragraph_tokens(paragraph)
-        if tokens:
-            paragraphs_.append(tokens)
-    pictures = []
-    for blip in document.iter('{http://schemas.openxmlformats.org/drawingml/2006/main}blip'):
-        target = rels.get(blip.get('{%s}embed' % R))
-        pictures.append(parts.get(target, b''))
-    return paragraphs_, pictures
+    """Return ordered body blocks and embedded image bytes."""
+    signature, images = _document_signature(path)
+    return signature['blocks'], images
+
+
+def _picture_location(item):
+    if item.get('block'):
+        return f"第 {item['image']} 图（第 {item['block']} 块，题号 {item.get('question') or '—'}）"
+    return f"第 {item['image']} 图（{item['part']}）"
+
+
+def compare_signatures(actual, baseline, *, compare_pictures=True):
+    if actual.get('schema_version') != 1 or baseline.get('schema_version') != 1:
+        raise ValueError('Unsupported DOCX signature schema')
+    problems = [*actual['problems'], *(f'基准：{item}' for item in baseline['problems'])]
+    for number, (got, want) in enumerate(zip_longest(actual['blocks'], baseline['blocks']), 1):
+        if got == want:
+            continue
+        context = got or want
+        kind = '段' if context['kind'] == 'paragraph' else '块'
+        location = f"第 {number} {kind}（题号 {context.get('question') or '—'}）"
+        if got and want and got['kind'] == want['kind'] == 'table':
+            if any(got[key] != want[key] for key in ('rows', 'cols', 'width_ratios', 'row_extents')):
+                problems.append(f'{location} 表格网格不一致')
+            got_cells = {(item['row'], item['col']): item for item in got['cells']}
+            want_cells = {(item['row'], item['col']): item for item in want['cells']}
+            for row, col in sorted(got_cells.keys() | want_cells.keys()):
+                if got_cells.get((row, col)) != want_cells.get((row, col)):
+                    problems.append(f'{location} 表格第 {row} 行第 {col} 列内容或合并拓扑不一致')
+        else:
+            problems.append(f'{location} 内容、顺序或结构不一致')
+    if compare_pictures:
+        for got, want in zip_longest(actual['pictures'], baseline['pictures']):
+            if got != want:
+                fields = [key for key in got.keys() | want.keys() if got.get(key) != want.get(key)
+                          ] if got and want else ['count']
+                problems.append(f'{_picture_location(got or want)} 不一致（{", ".join(sorted(fields))}）')
+    if actual['auxiliary'] != baseline['auxiliary']:
+        problems.append('页眉、页脚、脚注或尾注不一致')
+    metadata_a, metadata_b = actual['package_metadata'], baseline['package_metadata']
+    metadata_diff = [key for key in sorted(metadata_a.keys() | metadata_b.keys())
+                     if metadata_a.get(key) != metadata_b.get(key)]
+    return {'ok': not problems, 'problems': problems, 'package_metadata_diff': metadata_diff}
 
 
 def consistency(path, document, *, source=None, chemistry_format='native'):
-    """The Word file shows exactly the reviewed content: text, sub/superscripts, math, pictures.
-
-    The expected body is produced by exporting the same JSON again with the same exporter
-    and comparing paragraph signatures, so a changed numerator, denominator, exponent,
-    charge, reaction condition or picture is reported (F05). ``source`` is the JSON file's
-    path, needed to resolve image paths; without it pictures are compared by count only.
-    """
+    """Compare with a re-export of reviewed JSON. Without source, compare image slots only."""
     from export_docx import export_docx
+    from questions import project
 
-    problems = []
-    images = sum(1 for b in document.get('blocks', []) if b.get('type') == 'image')
     mode = 'student' if document.get('output_mode') == 'student' else 'original'
-    with tempfile.TemporaryDirectory() as temp:
-        temp = Path(temp)
-        expected_json = temp / 'expected.json'
-        asset_base = Path(source).resolve().parent if source is not None else None
-        payload = document
+    projected, _ = project(document, mode)
+    images = [block for block in projected.get('blocks', []) if block.get('type') == 'image']
+    actual = document_signature(path)
+    with tempfile.TemporaryDirectory() as temp_name:
+        temp = Path(temp_name)
+        reference_json = temp / 'expected.json'
+        payload = deepcopy(document)
         if source is None:
-            # Without image files the pictures become markers that match the picture token.
-            payload = json.loads(json.dumps(document))
-            payload['blocks'] = [{'type': 'text', 'text': IMAGE_TOKEN} if b.get('type') == 'image' else b
-                                 for b in payload.get('blocks', [])]
-        expected_json.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
-        export_docx(expected_json, temp / 'expected.docx', word_confirmed=True, report_path=temp / 'r.json',
-                    output_mode=mode, chemistry_format=chemistry_format, asset_base=asset_base)
-        want, want_pictures = body_signature(temp / 'expected.docx')
-    got, got_pictures = body_signature(path)
-    for index in range(max(len(want), len(got))):
-        a = want[index] if index < len(want) else None
-        b = got[index] if index < len(got) else None
-        if a != b:
-            problems.append(f'第 {index + 1} 段内容与题面不一致：期望 {"".join(a or [])[:60]}，'
-                            f'Word 为 {"".join(b or [])[:60]}')
-            if len(problems) >= 10:
-                break
-    if images != len(got_pictures):
-        problems.append(f'图片数量不一致：JSON {images}，Word {len(got_pictures)}')
-    elif source is not None and want_pictures != got_pictures:
-        problems.append('Word 中的图片与已验证的图件不一致')
-    return {'ok': not problems, 'problems': problems}
+            for block in payload['blocks']:
+                if block.get('type') == 'image':
+                    for key in ('path', 'redraw', 'svg_path', 'runs'):
+                        block.pop(key, None)
+                    block.update(type='text', text=IMAGE_TOKEN)
+        reference_json.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+        reference_docx = temp / 'expected.docx'
+        export_docx(reference_json, reference_docx, word_confirmed=True, report_path=temp / 'report.json',
+                    output_mode=mode, chemistry_format=chemistry_format,
+                    asset_base=Path(source).resolve().parent if source is not None else None)
+        expected = document_signature(reference_docx)
+    if source is None:
+        for block in expected['blocks']:
+            if block.get('tokens') == [{'text': IMAGE_TOKEN, 'marks': {}}]:
+                block['tokens'] = [{'picture': True}]
+    result = compare_signatures(actual, expected, compare_pictures=source is not None)
+    body_pictures = [item for item in actual['pictures'] if item['part'] == 'word/document.xml']
+    if len(images) != len(body_pictures):
+        result['problems'].append(f'图片数量不一致：JSON {len(images)}，Word {len(body_pictures)}')
+    # Report the source association alongside the verified Word picture slot.
+    result['picture_associations'] = [
+        {'image': item['image'], 'block': item['block'], 'question': item['question'],
+         'figure_id': (block.get('figure') or {}).get('figure_id', block.get('figure_id')),
+         'parent_block_id': (block.get('figure') or {}).get('parent_block_id')}
+        for item, block in zip(body_pictures, images)
+    ]
+    result['ok'] = not result['problems']
+    return result
 
 
 def main():
@@ -235,6 +465,10 @@ def main():
     parser.add_argument('docx')
     parser.add_argument('--forbidden', help='JSON list of strings that must not appear')
     parser.add_argument('--against', help='Reviewed JSON the document was exported from')
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument('--baseline-docx', help='Fixed DOCX reference')
+    baseline.add_argument('--baseline-signature', help='Previously recorded independent signature')
+    parser.add_argument('--dump-signature', help='Save the current signature as a new JSON file')
     parser.add_argument('--original', action='store_true', help='Original-answer mode: skip student-only checks')
     parser.add_argument('--chemistry-format', choices=['native', 'source'], default='native',
                         help='Chemistry format the Word file was exported with (for --against)')
@@ -242,6 +476,17 @@ def main():
     forbidden = json.loads(Path(args.forbidden).read_text(encoding='utf-8')) if args.forbidden else []
     report = audit(args.docx, forbidden, student=not args.original)
     report.pop('body')
+    if args.baseline_docx or args.baseline_signature or args.dump_signature:
+        signature = document_signature(args.docx)
+        report['ok'] &= not signature['problems']
+        report['problems'].extend(signature['problems'])
+        if args.dump_signature:
+            write_new(args.dump_signature, signature)
+        if args.baseline_docx or args.baseline_signature:
+            expected = (document_signature(args.baseline_docx) if args.baseline_docx
+                        else read_json(args.baseline_signature))
+            report['baseline'] = compare_signatures(signature, expected)
+            report['ok'] &= report['baseline']['ok']
     if args.against:
         against = Path(args.against)
         report['consistency'] = consistency(args.docx, json.loads(against.read_text(encoding='utf-8')), source=against,
@@ -252,4 +497,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (BadZipFile, KeyError, OSError, ValueError, etree.XMLSyntaxError) as exc:
+        print(json.dumps({'ok': False, 'problems': [str(exc)]}, ensure_ascii=False))
+        sys.exit(1)

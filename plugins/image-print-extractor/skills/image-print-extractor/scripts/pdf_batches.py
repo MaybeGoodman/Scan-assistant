@@ -57,15 +57,94 @@ def load(progress):
     return state
 
 
+HANDOFF_KINDS = {'question', 'material', 'figure_group'}
+
+
+def _handoff(state):
+    return deepcopy(state.get('handoff_summary', {'open': [], 'committed_questions': [], 'pending_reviews': []}))
+
+
+def _handoff_key(row):
+    return row['kind'], row['id']
+
+
+def _block_refs(item):
+    return set(item.get('blocks', [])) | {ref for sub in item.get('subquestions', []) for ref in sub.get('blocks', [])}
+
+
+def _update_handoff(state, entry, data):
+    """Carry partial identifiers outside the immutable question/material index."""
+    handoff = _handoff(state)
+    payload = data.get('handoff', {})
+    if not isinstance(payload, dict) or set(payload) - {'open', 'closed_figure_groups', 'pending_reviews'}:
+        raise ValueError('handoff must contain only open, closed_figure_groups or pending_reviews')
+    recent = handoff['open']
+    if (payload or recent) and next(b for b in state['batches'] if b['status'] == 'pending') is not entry:
+        raise ValueError('Batches with an open handoff must be submitted in page order')
+
+    active = {_handoff_key(item): item for item in recent}
+    current_blocks = {item['id'] for item in data['blocks'] if 'id' in item}
+    closed = {}
+    for field, kind in (('questions', 'question'), ('materials', 'material')):
+        for item in data.get(field, []):
+            key = kind, item[f'{kind}_id']
+            if key in active and not set(active[key]['block_ids']) <= _block_refs(item):
+                raise ValueError(f'{key[1]} closure must reference all blocks of its earlier batches')
+            active.pop(key, None)
+            closed[key] = item
+    group_ids = payload.get('closed_figure_groups', [])
+    if not isinstance(group_ids, list) or any(not isinstance(group, str) for group in group_ids):
+        raise ValueError('closed_figure_groups must be a list of figure group IDs')
+    if group_ids:
+        groups = {item.get('figure_group_id') for item in data.get('figures', [])}
+        for group in group_ids:
+            key = ('figure_group', group)
+            if key not in active or group not in groups:
+                raise ValueError(f'{group}: closing batch must own the combined figure group')
+            closed[key] = active.pop(key)
+    updates = payload.get('open', [])
+    if not isinstance(updates, list):
+        raise ValueError('handoff.open must be a list')
+    seen = set()
+    for row in updates:
+        if (not isinstance(row, dict) or row.get('kind') not in HANDOFF_KINDS
+                or not isinstance(row.get('id'), str) or not row['id']
+                or not isinstance(row.get('block_ids'), list) or not row['block_ids']
+                or any(not isinstance(ref, str) for ref in row['block_ids'])
+                or not isinstance(row.get('tail_context'), str) or len(row['tail_context']) > 500):
+            raise ValueError('Open handoff rows need kind, id, block_ids and tail_context (up to 500 characters)')
+        key = _handoff_key(row)
+        previous = active.get(key, {})
+        refs = previous.get('block_ids', [])
+        if key in seen or key in closed or not set(row['block_ids']) <= current_blocks | set(refs):
+            raise ValueError(f'{key[1]}: duplicate, closed, or refers to unregistered continuation blocks')
+        if row['kind'] == 'question' and row['id'] in handoff['committed_questions']:
+            raise ValueError(f'{key[1]}: a committed question cannot be reopened')
+        seen.add(key)
+        active[key] = {'kind': row['kind'], 'id': row['id'],
+                       'block_ids': list(dict.fromkeys([*refs, *row['block_ids']])),
+                       'tail_context': row['tail_context']}
+    if entry is state['batches'][-1] and active:
+        raise ValueError('Close all cross-batch questions, materials and figure groups before committing the last batch')
+    reviews = payload.get('pending_reviews', handoff['pending_reviews'])
+    if not isinstance(reviews, list) or any(not isinstance(item, str) for item in reviews):
+        raise ValueError('handoff.pending_reviews must be a list of IDs')
+    return {'open': list(active.values()), 'pending_reviews': list(dict.fromkeys(reviews)),
+            'committed_questions': list(dict.fromkeys([*handoff['committed_questions'],
+                                                       *(name for kind, name in closed if kind == 'question')]))}
+
+
 def status(progress):
     state = load(progress)
     done = [b for b in state['batches'] if b['status'] == 'done']
     pending = [b for b in state['batches'] if b['status'] != 'done']
+    next_batch = {'batch': pending[0]['batch'], 'pages': pending[0]['pages']} if pending else None
     return {'task_id': state['task_id'],
+            'handoff_summary': {**_handoff(state), 'next_pages': next_batch['pages'] if next_batch else []},
             'done_pages': sum(len(b['pages']) for b in done),
             'total_pages': len(state['selected_pages']),
             'done_batches': [b['batch'] for b in done],
-            'next_batch': {'batch': pending[0]['batch'], 'pages': pending[0]['pages']} if pending else None,
+            'next_batch': next_batch,
             'complete': not pending}
 
 
@@ -112,6 +191,7 @@ def commit(progress, batch, blocks_file):
     listed = [f.get('figure_id') for f in figures]
     if sorted(block_figures) != sorted(listed) or len(set(listed)) != len(listed):
         raise ValueError(f'第 {batch} 批：带 figure_id 的 image 块与 figures 必须一一对应')
+    state['handoff_summary'] = _update_handoff(state, entry, data)
     entry.update(status='done', blocks_file=relative, blocks_sha256=sha256(blocks_file))
     replace_atomic(progress, state)
     return entry
@@ -133,7 +213,7 @@ def merge(progress, output):
     unfinished = [b['batch'] for b in state['batches'] if b['status'] != 'done']
     if unfinished:
         raise ValueError(f'仍有未完成批次：{unfinished}')
-    blocks, figures, owners = [], [], {}
+    blocks, figures, owners, joined_ids = [], [], {}, {}
     index_layers = {'questions': ({}, 'question_id'), 'materials': ({}, 'material_id')}
     for entry in state['batches']:
         path = progress.parent / entry['blocks_file']
@@ -165,8 +245,15 @@ def merge(progress, output):
                 previous['runs'] = runs
                 if selection is not None:
                     previous['selection'] = selection
+                if 'id' in block and 'id' in previous:
+                    if block['id'] in owners or block['id'] in joined_ids:
+                        raise ValueError(f'block id 冲突：{block["id"]}')
+                    joined_ids[block['id']] = previous['id']
+                    owners[block['id']] = entry['batch']
                 continue
             if 'id' in block:
+                if block['id'] in joined_ids:
+                    raise ValueError(f'block id 冲突：{block["id"]}')
                 if block['id'] in owners:
                     raise ValueError(f'block id 冲突：{block["id"]}（第 {owners[block["id"]]} 批与第 {entry["batch"]} 批）')
                 owners[block['id']] = entry['batch']
@@ -198,7 +285,13 @@ def merge(progress, output):
                 for block_id in refs:
                     if block_id in owners:
                         spans.setdefault(owners[block_id], []).append(block_id)
-                value['source_spans'] = [{'batch': n, 'pages': pages[n], 'blocks': ids} for n, ids in sorted(spans.items())]
+                value['source_spans'] = [
+                    {'batch': n, 'pages': pages[n], 'blocks': list(dict.fromkeys(joined_ids.get(ref, ref) for ref in ids))}
+                    for n, ids in sorted(spans.items())
+                ]
+            for item in (value, *value.get('subquestions', [])):
+                if 'blocks' in item:
+                    item['blocks'] = list(dict.fromkeys(joined_ids.get(ref, ref) for ref in item['blocks']))
             values.append(value)
         result[key] = values
     if 'questions' in result or 'materials' in result:

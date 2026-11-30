@@ -65,19 +65,21 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 4. 遇到表格或图形，按 [富内容输出](references/rich-output.md) 生成真实表格并记录图形区域和正文关联（图题、图注保留在原位置）。用户明确要求“仅重绘插图”时，只确认仍有实质歧义的范围，按 [图片重绘](references/figure-redraw.md) 直接交付高清白底 PNG（及结构化 SVG，流水线传 `--format images`），不强制生成 Word 或重复询问是否重绘。文件导出（HTML／Word／纯图）优先使用流水线一次完成筛选、图片处理与导出：
 
    ```text
-   python -X utf8 <skill-dir>/scripts/pipeline.py run candidates.json --source <原始附件> --run-id r1 --scope <main|all-printed|all-text> [--preserve <类别>] [--include-handwriting] --image-mode <ignore|preserve|redraw> [--image-fallback original] [--disallow-handwriting-fallback] --format <html|docx|images> [--word-confirmed] [--output-mode <original|student>] [--chemistry-format <native|source>] [--paste-target <axmath|markdown>] [--blank-latex <underline|escaped>] --output <输出目录或 .docx>
+   python -X utf8 <skill-dir>/scripts/pipeline.py run candidates.json --source <原始附件> --run-id r1 --scope <main|all-printed|all-text> [--preserve <类别>] [--include-handwriting] --image-mode <ignore|preserve|redraw> [--image-fallback original] [--disallow-handwriting-fallback] [--reuse-from <前次台账>] --format <html|docx|images> [--word-confirmed] [--renderer <word|libreoffice>] [--reuse-render-from <前次页级台账>] [--output-mode <original|student>] [--chemistry-format <native|source>] [--paste-target <axmath|markdown>] [--blank-latex <underline|escaped>] --output <输出目录或 .docx>
    ```
 
    每次命令结束只看输出 JSON 的 `status`、`delivery` 和 `next_action`：
-   - `completed`：交付 `output`；`delivery=draft` 时说明是待复核草稿，复核后用 `pipeline.py finalize` 生成正式成品。
-   - `awaiting_review`：逐图（或逐子图及合成图组）查看 `view_files` 中的原图、PNG 和 SVG，在模板副本中如实填写 `status` 和全部 `checks`（不得照抄示例或一律填 `true`），另存后运行 `pipeline.py review --state <state> --reviews <文件>`。
-   - `needs_retry`（首次 `major_issue` 或结构化绘图 `render_errors`）：只为列出的插图或子图各写一个只含 `{"drawing": ...}` 的新文件，运行 `pipeline.py retry --state <state> --drawing <figure_id[:subfigure_id]>=<文件>`（旧用法 `--source <整份源文件>` 仍可用）。
-   - 交付后局部返修或事实纠正：运行 `pipeline.py repair --state <已完成state> --run-id <新run-id> --target <figure_id[:subfigure_id]> --drawing <target>=<文件> [--fact-correction <文件>] --output <新输出>`，未修改分区直接复用并做像素级不变校验。
+   - `completed`：交付 `output`。若 `delivery=draft`，说明待复核位置，处理后用 `pipeline.py finalize` 生成新 Word，新版仍经过页级门禁。
+   - `awaiting_review`：按 `view_files` 逐图查看原尺寸原图和候选 PNG，并核对结构化 SVG。按视觉结果填全部检查项，可以分批提交。填报错误时按 `issues` 改相应行，保留当前候选和尝试次数。另存后运行 `pipeline.py review --state <state> --reviews <文件>`。
+   - `needs_retry`：只修 `needs_retry` 列出的单图、子图或合成图。单图或子图补丁写 `{"drawing": {...}}`；合成图可写 `{"layout": {...}}`，或指定导致问题的子图。运行 `pipeline.py retry --state <state> --drawing <figure_id[:subfigure_id]>=<文件>`。单独报告 `failed_figures` 中已按规则回退的图。
+   - `awaiting_visual_review`：只读取 `visual_review.pending_page_files` 中的整页 PNG。首次 Word 交付须看全卷。逐页对照文档与题面后，把模板填好并另存，用 `pipeline.py visual-review --state <state> --reviews <文件>` 提交。
+   - `render_blocked`：查看结构审计和渲染原因。本机 Microsoft Word 或显式选用的 LibreOffice 可用后，运行 `pipeline.py render --state <state>`。按实际状态报告证据，等待通过才交付正式文件。
+   - 交付后局部返修或事实纠正：运行 `pipeline.py repair --state <已完成state> --run-id <新run-id> --target <figure_id[:subfigure_id]> --drawing <target>=<文件> [--fact-correction <文件>] --output <新输出>`，未修改分区直接复用并做像素级不变校验。整组布局补丁使用 `{"layout": {...}}`；跨轮用 `--reuse-from` 复用通过等价键和实际文件校验的图件。
    - `error`：按信息修复后重试。
 
    `--source` 为原始 PDF 或图片（超过 5 页须经 `pdf_batches.py` 分批合并）；`--scope`／`--preserve`／`--include-handwriting`、`--image-mode`、`--image-fallback`（仅选项 D 时传 `original`）和 `--word-confirmed` 必须如实来自当前聊天中的用户选择。无插图任务时可省略 `--image-mode`。
 
-   长任务控制上下文：每批 `commit` 后只看 `status` 输出，不重开已提交批次；重绘时每张图的理解与绘图写入单独 `figure_file`（见 [图片重绘](references/figure-redraw.md)），优先使用 `figure_components.py` 组件库；会话恢复或不确定进度时先运行 `pipeline.py resume <工作目录>`（一次列出流水线、PDF 批次和同类题台账），按 `next_action`／`next_batch` 继续，不凭记忆重建状态。
+   长任务控制上下文：每批 `commit` 后只看 `status` 输出，不重开已提交批次；重绘时每张图的理解与绘图写入单独 `figure_file`（见 [图片重绘](references/figure-redraw.md)），优先使用 `figure_components.py` 组件库；会话恢复或不确定进度时先运行 `pipeline.py resume <工作目录>`（一次列出流水线、PDF 批次和同类题台账），按 `next_action`／`handoff_summary` 继续。Word 首次验收看全部页，修订后只加载台账列出的整页 PNG。完整度量留在 `<run_id>-work/metrics.json`。
 
 5. 逐区域对照原图复核：检查过滤是否误删正文、条件、图内标记或印刷答案，以及漏字、顺序、印刷/手写混淆、公式与化学规范、表格合并和空白。文件模式先看筛选报告和导出复核记录，核对每处 `〔〕` 都在补写清单中有对应条目，无法推断处保留 `XXX`。
 6. 图片按开始前确定的 `image_mode` 依 [图片重绘](references/figure-redraw.md) 执行；仅当预扫描未发现、正式处理中才发现有效插图时，输出文字后补问一次“是否需要识别并重新绘制其中的图片？是 / 否”；预扫描发现但正式处理确认均无效时不再询问。每图最多两次生成，失败不得影响已完成文字与独立的格式选择。

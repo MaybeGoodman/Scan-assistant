@@ -10,10 +10,12 @@ from pathlib import Path
 import re
 import shutil
 import sys
+from time import monotonic
 from _common import BLANK_LATEX, CHEMISTRY_FORMATS, OUTPUT_MODES, PASTE_TARGETS, RUN_ID, local_path, read_json, replace_atomic, sha256, write_new
 from select_content import CATEGORIES, SCOPES, select_file
-from figure_drawing import CHECKS
-from figure_workflow import FALLBACKS, complete, fallback_choice, generate, plan, prepare_repair, review_template, text_document
+from figure_workflow import (FALLBACKS, ReviewSubmissionError, check_filled, complete, failed_figures,
+                             fallback_choice, figure_activity, generate, plan, prepare_repair,
+                             review_template, text_document)
 from pdf_batches import load as load_progress, status as batch_status
 
 FORMATS = ('html', 'docx', 'images')
@@ -67,6 +69,10 @@ def load_run(state_path):
     candidates = run.base / state['inputs']['candidates']
     if sha256(candidates) != state['inputs']['candidates_sha256']:
         raise ValueError('candidates.json 在本次运行开始后被修改，请用新的 run-id 从 run 重新开始')
+    inputs = state['inputs']
+    current = check_source(read_json(candidates), inputs['source'], run.base)
+    if any(inputs.get(key) != value for key, value in current.items()):
+        raise ValueError('原始附件或批次来源已变更，请以已确认的来源重新运行')
     return run, state
 
 
@@ -116,6 +122,25 @@ def check_source(document, source, base):
         raise ValueError('进度文件与 candidates.json 的源文件或所选页不一致')
     return {'source': str(source), 'source_sha256': digest, 'source_page_count': pages,
             'progress': rel(base, progress), 'selected_pages': provenance['selected_pages']}
+
+
+def preflight(candidates, source, fmt):
+    """Check the local Python dependencies and source/batch chain without rendering."""
+    from importlib.util import find_spec
+
+    candidates = Path(candidates).resolve()
+    document = read_json(candidates)
+    modules = ['PIL']
+    if Path(source).suffix.lower() == '.pdf' or fmt == 'docx':
+        modules.append('pypdfium2')
+    if fmt == 'docx':
+        modules.extend(('docx', 'lxml', 'latex2mathml'))
+    missing = [name for name in modules if find_spec(name) is None]
+    if missing:
+        return {'status': 'BLOCKED', 'missing_dependencies': missing}
+    origin = check_source(document, source, candidates.parent)
+    return {'status': 'ready', 'source_pages': origin.get('source_page_count', 1),
+            'selected_pages': origin.get('selected_pages'), 'batch_verified': 'progress' in origin}
 
 
 def inline_figure_files(document, base):
@@ -230,14 +255,99 @@ def export_result(run, state, source, output=None, report_name='word.review.json
                                 '把确认结果写成 resolutions 文件并运行 pipeline.py finalize 生成正式成品')
     else:
         state['next_action'] = '交付 output（正式成品）；如有失败插图，只简短说明对应位置无法可靠重绘'
+    if options['format'] == 'docx' and options.get('visual_review'):
+        state['visual_delivery'] = {'delivery': state['delivery'], 'next_action': state['next_action']}
+        state['visual_output_sha256'] = sha256(output)
+        if state['files'].get('render_ledger'):
+            state['files']['render_history'] = state['files']['render_ledger']
+        state['files']['render_ledger'] = rel(run.base, run.inwork(report_name.replace('.review.json', '.render-review.json')))
+        state.update(status='render_blocked', delivery='partial', step='visual_review',
+                     next_action='Run pipeline.py render --state <state> to resume this pending Word render')
+        run.save(state)
+        return _render_word(run, state)
     return state
+
+
+def verify_figure_inputs(run, state):
+    current = state['files'].get('reviewed_ledger')
+    if current:
+        check_filled(read_json(local_path(run.base, current)), [], run.base)
+
+
+def _visual_status(run, state, record, ledger_path):
+    import docx_render_review as render
+
+    review = render.summary(record)
+    state['visual_review'] = review
+    state['files']['render_ledger'] = rel(run.base, ledger_path)
+    state['files'].pop('render_history', None)
+    state['step'] = 'visual_review'
+    if record['status'] == 'completed' and record['structure']['status'] == 'PASS':
+        state.update(status='completed', **state['visual_delivery'])
+    elif record['status'] == 'awaiting_visual_review':
+        template = ledger_path.with_suffix('.template.json')
+        replace_atomic(template, render.review_template(record))
+        state['files']['render_template'] = rel(run.base, template)
+        state.update(status='awaiting_visual_review', delivery='partial',
+                     next_action=(f'逐页查看 pending_page_files 中的原尺寸 Word 页面 PNG，填写 {rel(run.base, template)} 的副本后'
+                                  '运行 pipeline.py visual-review --state <state> --reviews <已填文件>'))
+    else:
+        state.update(status='render_blocked', delivery='blocked',
+                     next_action='检查本地 Word 渲染或结构审计状态，再用 pipeline.py render --state <state> 续跑')
+    return state
+
+
+def _render_word(run, state):
+    from docx_render_review import render_review
+
+    verify_figure_inputs(run, state)
+    output = state['output']
+    if sha256(output) != state['visual_output_sha256']:
+        raise ValueError('Word output changed after export; it must be re-exported and audited')
+    files = state['files']
+    ledger = local_path(run.base, files['render_ledger'])
+    history = files.get('render_history')
+    previous = ledger if ledger.is_file() else (
+        local_path(run.base, history) if history else state['options'].get('reuse_render_from'))
+    record = render_review(output, ledger, renderer=state['options'].get('renderer'),
+                           dpi=state['options'].get('dpi', 200), previous=previous)
+    return _visual_status(run, state, record, ledger)
+
+
+def render_command(state_path):
+    run, state = load_run(state_path)
+    if state['status'] not in {'render_blocked', 'awaiting_visual_review'}:
+        raise ValueError('A pending Word render is required')
+    return guarded(run, state, lambda: _render_word(run, state), resumable=True, command='render')
+
+
+def visual_review_command(state_path, reviews_path):
+    from docx_render_review import submit_reviews
+
+    run, state = load_run(state_path)
+    if state['status'] != 'awaiting_visual_review':
+        raise ValueError('No pending Word page review')
+    ledger = local_path(run.base, state['files']['render_ledger'])
+
+    def action():
+        verify_figure_inputs(run, state)
+        if sha256(state['output']) != state['visual_output_sha256']:
+            raise ValueError('Word output changed after export')
+        if Path(reviews_path).resolve() == local_path(run.base, state['files']['render_template']):
+            raise ValueError('Submit a filled copy of the visual review template')
+        record = submit_reviews(ledger, read_json(reviews_path))
+        return _visual_status(run, state, record, ledger)
+
+    return guarded(run, state, action, resumable=True, command='visual-review')
 
 
 def awaiting(state, run, ledger, attempt, *, ledger_file=None, suffix=''):
     template = run.inwork(f'reviews{attempt}{suffix}.template.json')
-    write_new(template, review_template(ledger))
+    rows = review_template(ledger)['reviews']
+    replace_atomic(template, {'reviews': rows})
+    state.update(figure_activity(ledger))
+    state['failed_figures'] = failed_figures(ledger)
     filled = run.inwork(f'reviews{attempt}{suffix}.json')
-    rows = read_json(template)['reviews']
     state.update(status='awaiting_review', attempt=attempt,
                  view_files=[row['view_files'] for row in rows])
     lf = ledger_file or run.inwork(f'attempt{attempt}.json')
@@ -250,7 +360,11 @@ def awaiting(state, run, ledger, attempt, *, ledger_file=None, suffix=''):
 
 def retry_needed(state, run, ledger, attempt, reviewed_ledger):
     state['files']['reviewed_ledger'] = rel(run.base, reviewed_ledger)
-    state.update(status='needs_retry', attempt=attempt, needs_retry=ledger['needs_retry'])
+    state.update(figure_activity(ledger), failed_figures=failed_figures(ledger))
+    state.pop('view_files', None)
+    state.update(status='needs_retry', attempt=attempt, needs_retry=ledger['needs_retry'],
+                 composite_retries=[record['figure_id'] for record in ledger['records'] if record.get('composite_retry')])
+
     render_errors = {}
     for r in ledger['records']:
         if r.get('is_group'):
@@ -263,7 +377,7 @@ def retry_needed(state, run, ledger, attempt, reviewed_ledger):
         state['render_errors'] = render_errors
     else:
         state.pop('render_errors', None)
-    state['next_action'] = (f'为插图 {ledger["needs_retry"]} 各写一个只含 {{"drawing": ...}} 的新文件（放在 candidates.json 目录内），'
+    state['next_action'] = (f'为插图 {ledger["needs_retry"]} 写 {{"drawing": ...}}；待重试图组可写 {{"layout": ...}} 或修正指定子图，'
                             '不改 understanding、来源、关联和正文，然后运行 pipeline.py retry --drawing <figure_id>=<文件>'
                             '（每张图一个 --drawing）')
     return state
@@ -271,10 +385,14 @@ def retry_needed(state, run, ledger, attempt, reviewed_ledger):
 
 def finish_figures(run, state, result, ledger, attempt):
     figures_output = run.at('figures-reviewed.json')
-    write_new(figures_output, result)
+    if figures_output.exists():
+        if read_json(figures_output) != result:
+            raise ValueError(f'Existing reviewed figure output differs: {figures_output}')
+    else:
+        replace_atomic(figures_output, result)
     state['files']['figures_reviewed'] = rel(run.base, figures_output)
     processing = result.get('figure_processing', {})
-    state['failed_figures'] = processing.get('failed_figures', [])
+    state.update(figure_activity(ledger), failed_figures=failed_figures(ledger))
     for key in ('skipped_photos', 'fallback_figures', 'fallback_errors'):
         if processing.get(key):
             state[key] = processing[key]
@@ -287,7 +405,8 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
                 image_mode=None, image_fallback=None, disallow_handwriting_fallback=False,
                 fmt='html', word_confirmed=False, font=None, output,
                 output_mode='original', chemistry_format='native',
-                paste_target='axmath', blank_latex='underline'):
+                paste_target='axmath', blank_latex='underline', reuse_from=None,
+                visual_review=False, renderer=None, dpi=200, reuse_render_from=None):
     candidates = Path(candidates).resolve()
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise ValueError('run-id 只能包含字母、数字、下划线和连字符，长度 1–32')
@@ -322,13 +441,16 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
                          'disallow_handwriting_fallback': bool(disallow_handwriting_fallback),
                          'format': fmt, 'word_confirmed': word_confirmed is True, 'font': font,
                          'output': str(Path(output).resolve()), 'output_mode': output_mode,
+                         'reuse_from': str(Path(reuse_from).resolve()) if reuse_from else None,
+                         'visual_review': visual_review, 'renderer': renderer, 'dpi': dpi,
+                         'reuse_render_from': str(Path(reuse_render_from).resolve()) if reuse_render_from else None,
                          'chemistry_format': chemistry_format,
                          'paste_target': paste_target, 'blank_latex': blank_latex},
              'inputs': {'candidates': rel(run.base, candidates), 'candidates_sha256': sha256(candidates), **origin},
              'status': 'running', 'step': 'select', 'attempt': 0, 'files': {}}
     run.work.mkdir(parents=True)
     run.save(state)
-    return guarded(run, state, lambda: _run(run, state, candidates))
+    return guarded(run, state, lambda: _run(run, state, candidates), command='run')
 
 
 def _run(run, state, candidates):
@@ -359,13 +481,15 @@ def _run(run, state, candidates):
     state['uncertain_figures'] = decision.get('uncertain_figures', [])
     ledger = generate(document, run.base, run.images(), mode=options['image_mode'], font_path=options['font'],
                       image_fallback=options.get('image_fallback'),
-                      disallow_handwriting_fallback=options.get('disallow_handwriting_fallback', False))
-    write_new(run.inwork('attempt1.json'), ledger)
+                      disallow_handwriting_fallback=options.get('disallow_handwriting_fallback', False),
+                      reuse_from=options.get('reuse_from'))
+    replace_atomic(run.inwork('attempt1.json'), ledger)
     if any(r['state'] in {'awaiting_validation', 'awaiting_composite_validation'} for r in ledger['records']):
         return awaiting(state, run, ledger, 1)
     result, ledger = complete(ledger, [], run.base, font_path=options['font'])
     reviewed_ledger = run.inwork('reviewed1.json')
-    write_new(reviewed_ledger, ledger)
+    replace_atomic(reviewed_ledger, ledger)
+    state['files']['reviewed_ledger'] = rel(run.base, reviewed_ledger)
     if ledger['status'] == 'needs_retry':
         return retry_needed(state, run, ledger, 1, reviewed_ledger)
     state['attempt'] = 1
@@ -373,60 +497,56 @@ def _run(run, state, candidates):
     return finish_figures(run, state, result, ledger, 1)
 
 
-def check_filled(reviews):
-    """Refuse unfilled rows up front: complete() would otherwise record them as permanent failures."""
-    rows = reviews.get('reviews') if isinstance(reviews, dict) else reviews
-    if not isinstance(rows, list) or not rows:
-        raise ValueError('复核文件必须包含非空的 reviews 列表')
-    for row in rows:
-        fid = row.get('figure_id') if isinstance(row, dict) else None
-        if row.get('status') not in {'pass', 'minor_issue', 'major_issue', 'unreliable'}:
-            raise ValueError(f'插图 {fid} 的 status 未填写或无效；请看图后填写 pass/minor_issue/major_issue/unreliable')
-        checks = row.get('checks')
-        if not isinstance(checks, dict) or set(checks) != set(CHECKS) or any(type(v) is not bool for v in checks.values()):
-            raise ValueError(f'插图 {fid} 的 checks 必须对全部 {len(CHECKS)} 项逐一填写 true/false')
-        if not isinstance(row.get('notes'), list):
-            raise ValueError(f'插图 {fid} 的 notes 必须为列表')
-
-
 def review_command(state_path, reviews_path):
     run, state = load_run(state_path)
     if state['status'] != 'awaiting_review':
         raise ValueError(f'当前状态为 {state["status"]}，不能执行 review')
-    return guarded(run, state, lambda: _review(run, state, Path(reviews_path).resolve()), resumable=True)
+    return guarded(run, state, lambda: _review(run, state, Path(reviews_path).resolve()), resumable=True, command='review')
 
 
 def _review(run, state, reviews_path):
     attempt = state['attempt']
     template = run.base / state['files']['review_template']
-    if reviews_path == template.resolve():
+    if reviews_path is not None and reviews_path == template.resolve():
         raise ValueError('不得直接提交模板文件；请填写后另存为新文件')
-    reviews = read_json(reviews_path)
-    check_filled(reviews)
-    ledger = read_json(run.base / state['files']['ledger'])
-    result, ledger = complete(ledger, reviews, run.base, font_path=state['options'].get('font'))
+    reviews = read_json(reviews_path) if reviews_path is not None else []
+    lf = local_path(run.base, state['files']['ledger'])
+    ledger = read_json(lf)
+    try:
+        result, ledger = complete(ledger, reviews, run.base, font_path=state['options'].get('font'))
+    except ReviewSubmissionError as exc:
+        if exc.ledger is not None:
+            replace_atomic(lf, exc.ledger)
+            awaiting(state, run, exc.ledger, attempt, ledger_file=lf)
+        raise
+    replace_atomic(lf, ledger)
     if ledger['status'] == 'awaiting_validation':
-        # If subfigure reviews passed and now a figure group is awaiting composite review, save & emit composite template
-        if any(r.get('state') == 'awaiting_composite_validation' for r in ledger['records']):
-            comp_ledger = run.inwork(f'composite{attempt}.json')
-            if comp_ledger.exists():
-                replace_atomic(comp_ledger, ledger)
-            else:
-                write_new(comp_ledger, ledger)
-            state.pop('missing_reviews', None)
-            return awaiting(state, run, ledger, attempt, ledger_file=comp_ledger, suffix='.group')
+        awaiting(state, run, ledger, attempt, ledger_file=lf,
+                 suffix='.group' if any(row.get('scope') == 'group' for row in review_template(ledger)['reviews']) else '')
         state['missing_reviews'] = ledger['pending_reviews']
-        state['next_action'] = f'复核缺少以下插图：{ledger["pending_reviews"]}；补齐后重新运行 pipeline.py review'
         return state
     state.pop('missing_reviews', None)
     reviewed_ledger = run.inwork(f'reviewed{attempt}.json')
-    write_new(reviewed_ledger, ledger)
+    replace_atomic(reviewed_ledger, ledger)
     if ledger['status'] == 'needs_retry':
         return retry_needed(state, run, ledger, attempt, reviewed_ledger)
     state['files']['reviewed_ledger'] = rel(run.base, reviewed_ledger)
     state['step'] = 'export'
     state.pop('needs_retry', None)
     return finish_figures(run, state, result, ledger, attempt)
+
+
+def continue_command(state_path):
+    """Finish an interrupted transition using the durable ledger and existing receipts."""
+    run, state = load_run(state_path)
+    if state['status'] in {'awaiting_visual_review', 'render_blocked'}:
+        return render_command(state_path)
+    if state['status'] != 'awaiting_review':
+        raise ValueError('No pending continuation for this run')
+    ledger = read_json(local_path(run.base, state['files']['ledger']))
+    if review_template(ledger)['reviews']:
+        raise ValueError('Host figure reviews are still pending')
+    return guarded(run, state, lambda: _review(run, state, None), resumable=True, command='continue')
 
 
 def retry_command(state_path, source=None, drawings=None):
@@ -436,7 +556,7 @@ def retry_command(state_path, source=None, drawings=None):
     if (source is None) == (not drawings):
         raise ValueError('retry 需要 --source 或 --drawing 二选一')
     if source is not None:
-        return guarded(run, state, lambda: _retry(run, state, Path(source).resolve()), resumable=True)
+        return guarded(run, state, lambda: _retry(run, state, Path(source).resolve()), resumable=True, command='retry')
 
     def retry_patched():
         target = patch_drawings(run, state, drawings)
@@ -446,7 +566,7 @@ def retry_command(state_path, source=None, drawings=None):
             target.unlink(missing_ok=True)
             raise
 
-    return guarded(run, state, retry_patched, resumable=True)
+    return guarded(run, state, retry_patched, resumable=True, command='retry')
 
 
 def parse_drawings(values):
@@ -461,10 +581,26 @@ def parse_drawings(values):
     return drawings
 
 
+def read_patch(path, base):
+    path = Path(path).resolve()
+    if not path.is_relative_to(base):
+        raise ValueError(f'--drawing 必须位于工作目录内：{path}')
+    patch = read_json(path)
+    if (not isinstance(patch, dict) or not patch or set(patch) - {'layout', 'drawing'}
+            or any(not isinstance(value, dict) for value in patch.values())):
+        raise ValueError(f'{path} 只能包含 drawing 或 layout 对象')
+    return patch
+
+
 def patch_drawings(run, state, drawings):
     """Replace only the drawing of figures/subfigures that need a retry; generate() still rejects other changes."""
     wanted = set(state.get('needs_retry', []))
-    extra, missing = sorted(set(drawings) - wanted), sorted(wanted - set(drawings))
+    composite_groups = set(state.get('composite_retries', []))
+    selected_groups = {key.partition(':')[0] for key in drawings if ':' in key
+                       and key.partition(':')[0] in composite_groups}
+    extra = sorted(key for key in drawings if key not in wanted and
+                   not (':' in key and key.partition(':')[0] in selected_groups))
+    missing = sorted(wanted - set(drawings) - selected_groups)
     if extra:
         raise ValueError(f'插图 {extra} 不在 needs_retry 中，不能替换')
     if missing:
@@ -472,18 +608,24 @@ def patch_drawings(run, state, drawings):
     document = read_json(run.base / state['files']['figure_source'])
     figs = {f['figure_id']: f for f in document['figure_task']['figures']}
     for target_key, path in drawings.items():
-        resolved = Path(path).resolve()
-        if not resolved.is_relative_to(run.base):
-            raise ValueError(f'--drawing 文件必须位于 candidates.json 所在目录内：{path}')
-        data = read_json(resolved)
-        if not isinstance(data, dict) or set(data) != {'drawing'} or not isinstance(data['drawing'], dict):
-            raise ValueError(f'{path} 只能包含 {{"drawing": {{...}}}}')
+        patch = read_patch(path, run.base)
         fid, sep, sid = target_key.partition(':')
+        figure = figs[fid]
         if sep:
-            subs = {s['subfigure_id']: s for s in figs[fid].get('subfigures', [])}
-            subs[sid]['drawing'] = data['drawing']
+            if set(patch) != {'drawing'}:
+                raise ValueError(f'{target_key}: only a group can change layout')
+            sub = next((item for item in figure['subfigures'] if item['subfigure_id'] == sid), None)
+            if sub is None:
+                raise ValueError(f'{target_key}: unknown subfigure')
+            sub['drawing'] = patch['drawing']
+        elif figure.get('subfigures'):
+            if set(patch) != {'layout'}:
+                raise ValueError(f'{target_key}: patch the group layout or target individual subfigure drawings')
+            figure['layout'] = patch['layout']
+        elif set(patch) == {'drawing'}:
+            figure['drawing'] = patch['drawing']
         else:
-            figs[fid]['drawing'] = data['drawing']
+            raise ValueError(f'{target_key}: only a group can change layout')
     target = run.at(f'figure-source.a{state["attempt"] + 1}.json')
     write_new(target, document)
     return target.resolve()
@@ -497,12 +639,31 @@ def resume(directory):
     runs, batches, variant_runs = [], [], []
     for path in sorted({*directory.glob('*-work/*.state.json'), *directory.glob('*/*-work/*.state.json')}):
         try:
-            state = read_json(path)
+            _, state = load_run(path)
             row = {'run_id': state['run_id'], 'status': state['status'], 'next_action': state.get('next_action'),
                    'state': str(path)}
-            for key in ('needs_retry', 'missing_reviews', 'render_errors', 'error'):
+            if state['status'] == 'awaiting_review' and state['files'].get('ledger'):
+                ledger = read_json(local_path(state['base'], state['files']['ledger']))
+                rows = review_template(ledger)['reviews']
+                row['view_files'] = [item['view_files'] for item in rows]
+                row.update(figure_activity(ledger))
+                if not rows:
+                    row['next_action'] = 'Last figure receipts are saved; run pipeline.py continue --state <state>'
+            for key in ('needs_retry', 'missing_reviews', 'render_errors', 'error', 'failed_figures'):
                 if key in state:
                     row[key] = state[key]
+            if state.get('visual_review'):
+                row['visual_review'] = state['visual_review']
+            if state['status'] in {'completed', 'awaiting_visual_review', 'render_blocked'}:
+                try:
+                    verify_figure_inputs(Run(state['base'], state['run_id']), state)
+                    if state.get('visual_output_sha256') and sha256(state['output']) != state['visual_output_sha256']:
+                        raise ValueError('Word output changed after visual review')
+                except ReviewSubmissionError as exc:
+                    row.update(status='evidence_changed', error=exc.payload(),
+                               next_action='Restore the bound assets or start a new run with --reuse-from to isolate affected figures')
+                except (ValueError, OSError) as exc:
+                    row.update(status='evidence_changed', error=str(exc))
             runs.append(row)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             runs.append({'state': str(path), 'error': f'无法读取：{exc}'})
@@ -510,7 +671,8 @@ def resume(directory):
         try:
             info = batch_status(path)
             batches.append({'progress': str(path), 'done_pages': info['done_pages'], 'total_pages': info['total_pages'],
-                            'complete': info['complete'], 'next_batch': info['next_batch']})
+                            'complete': info['complete'], 'next_batch': info['next_batch'],
+                            'handoff_summary': info.get('handoff_summary')})
         except (OSError, ValueError, KeyError, TypeError) as exc:
             batches.append({'progress': str(path), 'error': f'无法读取：{exc}'})
     gen_files = sorted({*directory.glob('*-gen/*.gen.json'), *directory.glob('*/*-gen/*.gen.json')})
@@ -541,7 +703,7 @@ def _retry(run, state, source):
     created = []
     try:
         attempt_file = run.inwork(f'attempt{attempt}.json')
-        write_new(attempt_file, ledger)
+        replace_atomic(attempt_file, ledger)
         created.append(attempt_file)
         state['files']['figure_source'] = rel(run.base, source)
         state.pop('needs_retry', None)
@@ -550,8 +712,11 @@ def _retry(run, state, source):
             return awaiting(state, run, ledger, attempt)
         result, ledger = complete(ledger, [], run.base, font_path=state['options'].get('font'))
         reviewed_file = run.inwork(f'reviewed{attempt}.json')
-        write_new(reviewed_file, ledger)
+        replace_atomic(reviewed_file, ledger)
+        state['files']['reviewed_ledger'] = rel(run.base, reviewed_file)
         created.append(reviewed_file)
+        if ledger['status'] == 'needs_retry':
+            return retry_needed(state, run, ledger, attempt, reviewed_file)
         state['attempt'] = attempt
         return finish_figures(run, state, result, ledger, attempt)
     except Exception:
@@ -560,7 +725,8 @@ def _retry(run, state, source):
         raise
 
 
-def repair_command(state_path, new_run_id, *, targets, drawings=None, fact_correction_path=None, output):
+def repair_command(state_path, new_run_id, *, targets, drawings=None, fact_correction_path=None, output,
+                   visual_review=None):
     """Start a new task-version run repairing only specified figure/subfigure targets (V1.1 Section 5.2)."""
     prev_run, prev_state = load_run(state_path)
     if prev_state['status'] != 'completed':
@@ -574,17 +740,19 @@ def repair_command(state_path, new_run_id, *, targets, drawings=None, fact_corre
     if used:
         raise FileExistsError(f'run-id {new_run_id} 已在该目录使用过：{used[0]}，请换一个 run-id')
     prev_ledger = read_json(prev_run.base / prev_state['files']['reviewed_ledger'])
-    loaded_drawings = {}
+    loaded_drawings, loaded_layouts = {}, {}
     for target_key, path in (drawings or {}).items():
-        resolved = Path(path).resolve()
-        if not resolved.is_relative_to(new_run.base):
-            raise ValueError(f'--drawing 文件必须位于工作目录内：{path}')
-        data = read_json(resolved)
-        if not isinstance(data, dict) or set(data) != {'drawing'} or not isinstance(data['drawing'], dict):
-            raise ValueError(f'{path} 只能包含 {{"drawing": {{...}}}}')
-        loaded_drawings[target_key] = data['drawing']
+        patch = read_patch(path, new_run.base)
+        if 'drawing' in patch:
+            loaded_drawings[target_key] = patch['drawing']
+        if 'layout' in patch:
+            loaded_layouts[target_key] = patch['layout']
     fact_correction = read_json(Path(fact_correction_path).resolve()) if fact_correction_path else None
     new_options = {**prev_state['options'], 'output': str(Path(output).resolve())}
+    if visual_review is not None:
+        new_options['visual_review'] = visual_review
+    if prev_state['files'].get('render_ledger'):
+        new_options['reuse_render_from'] = str(local_path(prev_run.base, prev_state['files']['render_ledger']))
     state = {
         'schema_version': 1, 'run_id': new_run_id, 'base': str(new_run.base),
         'parent_run_id': prev_state['run_id'],
@@ -601,34 +769,37 @@ def repair_command(state_path, new_run_id, *, targets, drawings=None, fact_corre
     def _do_repair():
         ledger = prepare_repair(
             prev_ledger, new_run.base, new_run.images(),
-            targets=targets, updated_drawings=loaded_drawings,
+            targets=targets, updated_drawings=loaded_drawings, updated_layouts=loaded_layouts,
             fact_correction=fact_correction, font_path=new_options.get('font'),
         )
         source = new_run.at('figure-source.json')
         write_new(source, ledger['document'])
         state['files']['figure_source'] = rel(new_run.base, source)
         state['task_version'] = ledger['task_version']
-        write_new(new_run.inwork('attempt1.json'), ledger)
+        replace_atomic(new_run.inwork('attempt1.json'), ledger)
         if any(r['state'] in {'awaiting_validation', 'awaiting_composite_validation'} for r in ledger['records']):
             return awaiting(state, new_run, ledger, 1)
         result, done_ledger = complete(ledger, [], new_run.base, font_path=new_options.get('font'))
         reviewed_ledger = new_run.inwork('reviewed1.json')
-        write_new(reviewed_ledger, done_ledger)
+        replace_atomic(reviewed_ledger, done_ledger)
+        state['files']['reviewed_ledger'] = rel(new_run.base, reviewed_ledger)
         if done_ledger['status'] == 'needs_retry':
             return retry_needed(state, new_run, done_ledger, 1, reviewed_ledger)
         state['attempt'] = 1
         state['step'] = 'export'
         return finish_figures(new_run, state, result, done_ledger, 1)
 
-    return guarded(new_run, state, _do_repair)
+    return guarded(new_run, state, _do_repair, command='repair')
 
 
-def finalize_command(state_path, resolutions_path, output):
+def finalize_command(state_path, resolutions_path, output, *, visual_review=None):
     """Re-export with host/user review resolutions; every key must match a current review item."""
     run, state = load_run(state_path)
     if state['status'] != 'completed' or state.get('delivery') != 'draft':
         raise ValueError('只有已完成且交付状态为 draft 的运行可以 finalize')
-    return guarded(run, state, lambda: _finalize(run, state, Path(resolutions_path).resolve(), output), resumable=True)
+    if visual_review is not None:
+        state['options']['visual_review'] = visual_review
+    return guarded(run, state, lambda: _finalize(run, state, Path(resolutions_path).resolve(), output), resumable=True, command='finalize')
 
 
 def _finalize(run, state, resolutions_path, output):
@@ -670,27 +841,82 @@ def _finalize(run, state, resolutions_path, output):
     return state
 
 
-def guarded(run, state, action, *, resumable=False):
+def record_metrics(run, state, command, started):
+    path = run.work / 'metrics.json'
+    data = read_json(path) if path.is_file() else {
+        'schema_version': 1,
+        'counting': {'commands': 'local pipeline invocations including rejected submissions',
+                     'render_attempts': 'unique figure, subfigure or group attempts including render errors',
+                     'figure_view_files': 'unique original/PNG view paths emitted; SVG counted separately',
+                     'word_pages': 'pages decoded locally; pending counts full pages for host viewing',
+                     'model_metrics': 'UNAVAILABLE: provide a separate host usage log'},
+        'commands': {}, 'render_attempts': [], 'figure_view_files': [], 'figure_svgs': [], 'word_renders': []}
+    entry = data['commands'].setdefault(command, {'calls': 0, 'seconds': 0})
+    entry['calls'] += 1
+    entry['seconds'] = round(entry['seconds'] + monotonic() - started, 4)
+    files = state['files']
+    latest = (files.get('ledger') if state['status'] == 'awaiting_review'
+              else files.get('reviewed_ledger', files.get('ledger')))
+    if latest:
+        current = read_json(local_path(run.base, latest))
+        attempts = set(data['render_attempts'])
+        for figure in current['records']:
+            fid = figure['figure_id']
+            for label, rows in [(fid, figure.get('attempts', []) + figure.get('composite_attempts', [])),
+                                *((f'{fid}:{row["subfigure_id"]}', row['attempts'])
+                                  for row in figure.get('subfigures', []))]:
+                if rows and not rows[-1].get('reused'):
+                    attempts.update(f"{label}:{row['attempt']}" for row in rows if not row.get('reused'))
+        data['render_attempts'] = sorted(attempts)
+    for key, names in (('figure_view_files', ('source', 'png')), ('figure_svgs', ('svg',))):
+        data[key] = sorted(set(data[key]) | {row[name] for row in state.get('view_files', [])
+                                            for name in names if row.get(name)})
+    if files.get('render_ledger') and 'visual_review' in state:
+        render_path = local_path(run.base, files['render_ledger'])
+        signature = sha256(render_path)
+        if command != 'visual-review' and all(row['record_sha256'] != signature for row in data['word_renders']):
+            visual = state['visual_review']
+            data['word_renders'].append({'record_sha256': signature, 'rendered_pages': visual['page_count'],
+                                         'reused_pages': len(visual['reused_pages']),
+                                         'pending_pages': len(visual['pending_page_files'])})
+    data['reused_figures'] = state.get('reused_figures', [])
+    data['redrawn_figures'] = state.get('redrawn_figures', [])
+    replace_atomic(path, data)
+
+
+def guarded(run, state, action, *, resumable=False, command):
     """Record failures in the state file. review/retry failures keep the resumable status."""
+    started = monotonic()
     snapshot = json.loads(json.dumps(state))
     try:
         state = action()
     except Exception as exc:
         failed = snapshot if resumable else state
+        if isinstance(exc, ReviewSubmissionError) and exc.ledger is not None and resumable:
+            failed = state
+            if command in {'render', 'visual-review'}:
+                ledger_path = local_path(run.base, failed['files']['reviewed_ledger'])
+                replace_atomic(ledger_path, exc.ledger)
+                failed.update(status='evidence_changed', delivery='blocked',
+                              next_action='Restore affected assets or run again with --reuse-from')
         failed['error'] = {'step': failed.get('step'), 'message': str(exc)}
+        if isinstance(exc, ReviewSubmissionError):
+            failed['error'].update(exc.payload())
         if not resumable:
             failed.update(status='error', next_action='按 error 信息修复输入后，用新的 run-id 重新运行 pipeline.py run')
         run.save(failed)
+        record_metrics(run, failed, command, started)
         raise
     state.pop('error', None)
     run.save(state)
+    record_metrics(run, state, command, started)
     return state
 
 
 def summary(state):
     keys = ('status', 'delivery', 'open_review_items', 'output_mode', 'run_id', 'parent_run_id', 'task_version',
-            'repaired_targets', 'next_action', 'output', 'view_files', 'needs_retry', 'render_errors', 'missing_reviews',
-            'failed_figures', 'skipped_photos', 'fallback_figures', 'fallback_errors',
+            'repaired_targets', 'visual_review', 'composite_retries', 'next_action', 'output', 'view_files', 'needs_retry', 'render_errors', 'missing_reviews',
+            'reused_figures', 'redrawn_figures', 'failed_figures', 'skipped_photos', 'fallback_figures', 'fallback_errors',
             'figures_removed_by_selection', 'uncertain_figures', 'selection_needs_review', 'error')
     result = {k: state[k] for k in keys if k in state}
     result['state'] = str(Path(state['base']) / f'{state["run_id"]}-work' / f'{state["run_id"]}.state.json')
@@ -702,6 +928,10 @@ def main():
         sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
+    p = sub.add_parser('preflight')
+    p.add_argument('candidates')
+    p.add_argument('--source', required=True)
+    p.add_argument('--format', choices=FORMATS, required=True)
     p = sub.add_parser('run')
     p.add_argument('candidates')
     p.add_argument('--source', required=True, help='Original attachment (PDF or image) the candidates came from')
@@ -714,7 +944,11 @@ def main():
                    help='redraw only: keep the original crop for failed figures and photos (original)')
     p.add_argument('--disallow-handwriting-fallback', action='store_true',
                    help='Fallback to placeholder instead of original crop when source region contains handwriting')
+    p.add_argument('--reuse-from', help='Previous state or figure ledger')
     p.add_argument('--format', choices=FORMATS, required=True)
+    p.add_argument('--renderer', choices=('word', 'libreoffice'))
+    p.add_argument('--dpi', type=int, default=200)
+    p.add_argument('--reuse-render-from', help='Previous page visual review ledger')
     p.add_argument('--word-confirmed', action='store_true', help='Use only after the user explicitly chose Word')
     p.add_argument('--font', help='Font supporting figure labels')
     p.add_argument('--output', required=True, help='HTML/images output directory or .docx file')
@@ -745,12 +979,23 @@ def main():
     p.add_argument('--drawing', action='append', default=[], help='<target>=<file with {"drawing": ...}>; repeatable')
     p.add_argument('--fact-correction', help='Optional JSON {"reason", "evidence", "updates": {target: understanding}}')
     p.add_argument('--output', required=True, help='New output directory or .docx for the repaired version')
+    p = sub.add_parser('continue')
+    p.add_argument('--state', required=True)
+    p = sub.add_parser('render')
+    p.add_argument('--state', required=True)
+    p = sub.add_parser('visual-review')
+    p.add_argument('--state', required=True)
+    p.add_argument('--reviews', required=True)
     p = sub.add_parser('resume')
     p.add_argument('directory')
     p = sub.add_parser('status')
     p.add_argument('--state', required=True)
     args = parser.parse_args()
     try:
+        if args.command == 'preflight':
+            result = preflight(args.candidates, args.source, args.format)
+            print(json.dumps(result, ensure_ascii=False))
+            sys.exit(0 if result['status'] == 'ready' else 2)
         if args.command == 'run':
             state = run_command(args.candidates, args.run_id, source=args.source, scope=args.scope, preserve=args.preserve,
                                 include_handwriting=args.include_handwriting, image_mode=args.image_mode,
@@ -759,9 +1004,11 @@ def main():
                                 fmt=args.format, word_confirmed=args.word_confirmed, font=args.font,
                                 output=args.output, output_mode=args.output_mode,
                                 chemistry_format=args.chemistry_format,
-                                paste_target=args.paste_target, blank_latex=args.blank_latex)
+                                paste_target=args.paste_target, blank_latex=args.blank_latex, reuse_from=args.reuse_from,
+                                visual_review=True, renderer=args.renderer, dpi=args.dpi,
+                                reuse_render_from=args.reuse_render_from)
         elif args.command == 'finalize':
-            state = finalize_command(args.state, args.resolutions, args.output)
+            state = finalize_command(args.state, args.resolutions, args.output, visual_review=True)
         elif args.command == 'review':
             state = review_command(args.state, args.reviews)
         elif args.command == 'retry':
@@ -769,14 +1016,23 @@ def main():
         elif args.command == 'repair':
             state = repair_command(args.state, args.run_id, targets=args.target,
                                    drawings=parse_drawings(args.drawing) if args.drawing else None,
-                                   fact_correction_path=args.fact_correction, output=args.output)
+                                   fact_correction_path=args.fact_correction, output=args.output, visual_review=True)
+        elif args.command == 'continue':
+            state = continue_command(args.state)
+        elif args.command == 'render':
+            state = render_command(args.state)
+        elif args.command == 'visual-review':
+            state = visual_review_command(args.state, args.reviews)
         elif args.command == 'resume':
             print(json.dumps(resume(args.directory), ensure_ascii=False, indent=2))
             return
         else:
             state = read_json(args.state)
     except Exception as exc:
-        print(json.dumps({'status': 'error', 'error': str(exc)}, ensure_ascii=False))
+        result = {'status': 'error', 'error': str(exc)}
+        if isinstance(exc, ReviewSubmissionError):
+            result.update(exc.payload())
+        print(json.dumps(result, ensure_ascii=False))
         sys.exit(1)
     print(json.dumps(summary(state), ensure_ascii=False, indent=2))
 

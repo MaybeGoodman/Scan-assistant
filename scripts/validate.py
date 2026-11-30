@@ -18,6 +18,7 @@ for entry in catalog['plugins']:
     for key in ('name', 'version', 'description', 'author', 'repository'):
         assert portable[key] == legacy[key], key
     assert portable['name'] == entry['name'] == plugin.name
+    assert entry['version'] == portable['version']
     ui = portable['extensions']['com.openai']['interface']
     assert ui == legacy['interface']
     for key in ('composerIcon', 'logo'):
@@ -43,4 +44,5 @@ assert [e['name'] for e in claude_catalog['plugins']] == [e['name'] for e in cat
 for entry, codex_entry in zip(claude_catalog['plugins'], catalog['plugins']):
     assert entry['source'] == codex_entry['source']['path']
     assert entry['description']
+    assert entry['version'] == codex_entry['version']
 print('Package checks passed')

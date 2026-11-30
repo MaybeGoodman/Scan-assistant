@@ -1,10 +1,12 @@
 """V1.0: question index, student projection, native chemistry in Word, draft/final gate, finalize."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 TESTS = Path(__file__).resolve().parent
@@ -244,9 +246,42 @@ class DeliveryGateTests(unittest.TestCase):
 
 class PipelineFinalizeTests(unittest.TestCase):
     def run_cli(self, *args):
-        result = subprocess.run([sys.executable, '-X', 'utf8', str(SCRIPTS / 'pipeline.py'), *map(str, args)],
-                                capture_output=True, text=True, encoding='utf-8')
-        return result.returncode, json.loads(result.stdout)
+        from docx import Document
+        from reportlab.pdfgen.canvas import Canvas
+        import docx_render_review
+        import pipeline
+
+        def fixture_pdf(source, output, timeout):
+            pdf = Canvas(str(output))
+            lines = [' '.join(p.text.split()) for p in Document(source).paragraphs]
+            # Model the distinct draft/final page output without requiring Office in CI.
+            pdf.drawString(30, 770, 'final' if source.name == 'final.docx' else 'draft')
+            pdf.drawString(30, 750, str(len(lines)))
+            pdf.save()
+            return {'version': 'fixture'}
+
+        argv = ['pipeline.py', *map(str, args)]
+        output = StringIO()
+        output.reconfigure = lambda **_: None
+        code = 0
+        with patch.object(sys, 'argv', argv), redirect_stdout(output), patch.object(docx_render_review, '_word_pdf', fixture_pdf):
+            try:
+                pipeline.main()
+            except SystemExit as exc:
+                code = exc.code
+        return code, json.loads(output.getvalue())
+
+    def review_pages(self, state, root):
+        from _common import read_json
+        file = Path(state['state'])
+        saved = read_json(file)
+        data = read_json(root / saved['files']['render_template'])
+        for row in data['reviews']:
+            row['review_status'] = 'pass'
+            row['notes'] = ['synthetic fixture receipt']
+        output = root / 'accepted-pages.json'
+        output.write_text(json.dumps(data), encoding='utf-8')
+        return self.run_cli('visual-review', '--state', file, '--reviews', output)
 
     def test_draft_then_finalize_with_current_keys_only(self):
         from PIL import Image
@@ -258,7 +293,9 @@ class PipelineFinalizeTests(unittest.TestCase):
             (root / 'c.json').write_text(json.dumps(document, ensure_ascii=False), encoding='utf-8')
             code, state = self.run_cli('run', root / 'c.json', '--source', root / 'page.png', '--run-id', 'r1',
                                        '--format', 'docx', '--word-confirmed', '--output', root / 'out.docx',
-                                       '--output-mode', 'original')
+                                       '--output-mode', 'original', '--renderer', 'word')
+            self.assertEqual((code, state['status'], state['delivery']), (0, 'awaiting_visual_review', 'partial'))
+            code, state = self.review_pages(state, root)
             self.assertEqual((code, state['status'], state['delivery']), (0, 'completed', 'draft'))
             stale = root / 'stale.json'
             stale.write_text(json.dumps({'resolutions': [{'key': 'inference:blocks[2]:000000000000',
@@ -275,6 +312,8 @@ class PipelineFinalizeTests(unittest.TestCase):
                             encoding='utf-8')
             code, state = self.run_cli('finalize', '--state', state['state'], '--resolutions', good,
                                        '--output', root / 'final.docx')
+            self.assertEqual((code, state['status'], state['delivery']), (0, 'awaiting_visual_review', 'partial'))
+            code, state = self.review_pages(state, root)
             self.assertEqual((code, state['delivery']), (0, 'final'))
             self.assertTrue((root / 'final.docx').exists() and (root / 'out.docx').exists())
 

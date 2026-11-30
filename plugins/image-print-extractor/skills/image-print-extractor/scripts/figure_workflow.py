@@ -4,17 +4,19 @@ The host detects/classifies/understands images and compares the real outputs.
 This module neither performs OCR nor calls an image/vision service.
 """
 import argparse
+import shutil
 from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
 import re
 import sys
-from _common import local_path, read_json, sha256, write_new as write_json
+from _common import local_path, read_json, replace_atomic, sha256, write_new as write_json
 from confirmation import reply_mode
 from export_page import image_source
+import figure_drawing as drawing_engine
 from figure_drawing import (
-    CHECKS, check_black_white, compose_group_tiles, number, render,
+    CHECKS, check_black_white, compose_group_tiles, number, render, safe_svg,
     render_placeholder_tile, verify_unchanged_regions,
 )
 
@@ -24,6 +26,8 @@ CORE_TYPES = {'geometry','coordinates','function','motion','force','circuit','op
 TYPES = CORE_TYPES | {'photo','table','formula','watermark','qr','logo','advertisement','decoration','unknown'}
 SUBFIGURE_ID_RE = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,63}')
 MAX_ATTEMPTS = 2
+REVIEW_STATUSES = ('pass', 'minor_issue', 'major_issue', 'unreliable')
+ACCEPTED = {'pass', 'minor_issue'}
 FALLBACKS = ('placeholder','original')
 LABEL_FORBIDDEN = re.compile(r'[\[\]\n\r]')
 
@@ -211,6 +215,143 @@ def _handwriting_blocks_original(item, ledger_disallow):
     return bool(item.get('has_handwriting')) and item.get('allow_handwriting_original_exception') is not True
 
 
+def load_reuse(path, base):
+    path = Path(path).resolve()
+    previous = read_json(path)
+    if 'records' in previous:
+        return previous, Path(previous.get('asset_base', base)).resolve()
+    old_base = Path(previous['base']).resolve()
+    files = previous['files']
+    ledger_path = files.get('reviewed_ledger') or files['ledger']
+    return read_json(local_path(old_base, ledger_path)), old_base
+
+
+def render_fingerprint(font_path, disallow_hw):
+    paths = set(drawing_engine.CJK_FONTS + drawing_engine.SANS_FONTS)
+    for variants in drawing_engine.SERIF_FONTS.values():
+        paths.update(map(str, variants))
+    if font_path:
+        paths.add(str(Path(font_path).resolve()))
+    files = {str(path): sha256(path) for path in map(Path, sorted(paths)) if path.is_file()}
+    scripts = Path(__file__).resolve().parent
+    code = {path.name: sha256(path) for path in scripts.glob('figure_*.py')}
+    from PIL import __version__ as pillow_version
+    return fingerprint({'font': str(Path(font_path).resolve()) if font_path else None,
+                        'fonts': files, 'scale': 3, 'pillow': pillow_version, 'code': code,
+                        'disallow_handwriting_fallback': bool(disallow_hw)})
+
+
+def _definition_key(item, figure, base, source_hash, renderer):
+    definition = {key: value for key, value in item.items() if key not in ('source_path', 'subfigures')}
+    association = {key: figure.get(key) for key in
+                   ('figure_id', 'source_page', 'source_bbox', 'parent_block_id', 'figure_type',
+                    'relation', 'figure_group_id', 'group_dependency')}
+    generated = definition.get('drawing', {}).get('generated_png')
+    drawing_hash = fingerprint([definition.get('drawing'), sha256(image_source(base, generated)) if generated else None])
+    return {'association': association, 'definition_sha256': fingerprint(definition),
+            'understanding_sha256': fingerprint(definition.get('understanding')),
+            'drawing_sha256': drawing_hash, 'source_sha256': source_hash, 'renderer': renderer,
+            'subfigure_id': item.get('subfigure_id')}
+
+
+def _reuse_candidate(old, current_key, source, old_base, base, output_dir, stem):
+    if not old or old.get('reuse_key') != current_key or old.get('validation_status') not in ACCEPTED:
+        return None
+    copied = deepcopy(old)
+    try:
+        if list(_verify_evidence(old, old_base)) or sha256(image_source(base, source)) != current_key['source_sha256']:
+            return None
+        receipt = old.get('review')
+        if (not isinstance(receipt, dict) or receipt.get('figure_id') != current_key['association']['figure_id']
+                or receipt.get('subfigure_id') != current_key.get('subfigure_id')
+                or (receipt.get('scope') == 'group') != ('tiles' in current_key)
+                or review_candidate(old, receipt, old_base) not in ACCEPTED):
+            return None
+        output_dir.mkdir(parents=True, exist_ok=True)
+        for fmt in ('png', 'svg'):
+            field = f'{fmt}_path'
+            if not old.get(field):
+                continue
+            target = output_dir / f'{stem}.{fmt}'
+            with target.open('xb') as stream, local_path(old_base, old[field]).open('rb') as original:
+                shutil.copyfileobj(original, stream)
+            copied[field] = target.relative_to(base).as_posix()
+            if sha256(target) != old[f'{fmt}_sha256']:
+                raise ValueError(f'{fmt} changed while copying accepted evidence')
+    except (OSError, ValueError, KeyError, TypeError):
+        for fmt in ('png', 'svg'):
+            field = f'{fmt}_path'
+            if copied.get(field) != old.get(field):
+                local_path(base, copied[field]).unlink(missing_ok=True)
+        return None
+    copied['reused'] = True
+    return copied
+
+
+def _reuse_original(old, key, base, old_base, *, output_dir, fid, record):
+    if old.get('reuse_key') != key or old.get('state') not in {'skipped_photo', 'preserved'}:
+        return False
+    try:
+        original = image_source(old_base, old.get('output_path') or old['source_path'])
+        if sha256(original) != key['source_sha256']:
+            return False
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output = output_dir / f'figure-{fid}-original{original.suffix}'
+        with output.open('xb') as stream:
+            stream.write(original.read_bytes())
+        if sha256(output) != key['source_sha256']:
+            output.unlink()
+            return False
+    except (OSError, ValueError, KeyError):
+        return False
+    record['output_path'] = output.relative_to(base).as_posix()
+    return True
+
+
+def _accepted_attempt(record, key='attempts'):
+    if record and record.get(key):
+        entry = record[key][-1]
+        if entry.get('validation_status') in ACCEPTED:
+            return entry
+    return None
+
+
+def _generate_or_reuse(item, record, figure, base, output_dir, font_path, renderer, reuse=None):
+    sid = item.get('subfigure_id')
+    source = item.get('source_path') or figure['source_path']
+    if record.get('state') in {'pending', None}:
+        source_hash = sha256(image_source(base, source))
+        key = _definition_key(item, figure, base, source_hash, renderer)
+        if reuse:
+            old, old_base = reuse
+            fid = figure['figure_id']
+            stem = f'figure-{fid}-{sid}-reused' if sid else f'figure-{fid}-reused'
+            accepted = _reuse_candidate(old, key, source, old_base, base, output_dir, stem)
+            if accepted:
+                record['attempts'] = [accepted]
+                record.update(state='validated', validated=True, generated=True, failed=False,
+                              understood=True, redrawable=True, source_sha256=source_hash)
+                return
+    count = len(record['attempts'])
+    _generate_one_item(item, record, figure['figure_id'], sid, base, output_dir, font_path, figure['source_path'])
+    if len(record['attempts']) > count:
+        record['attempts'][-1]['reuse_key'] = _definition_key(item, figure, base, record['source_sha256'], renderer)
+
+
+def figure_activity(ledger):
+    reused, redrawn = [], []
+    for record in ledger['records']:
+        fid = record['figure_id']
+        objects = [(fid, record.get('composite_attempts' if record.get('is_group') else 'attempts', []))]
+        objects.extend((f'{fid}:{sub["subfigure_id"]}', sub['attempts']) for sub in record.get('subfigures', []))
+        for label, attempts in objects:
+            if attempts:
+                (reused if attempts[-1].get('reused') else redrawn).append(label)
+            elif label == fid and record['state'] in {'skipped_photo', 'preserved'} and record.get('reused'):
+                reused.append(label)
+    return {'reused_figures': reused, 'redrawn_figures': redrawn}
+
+
 def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, parent_source_path):
     """Generate one attempt for a single figure or a single subfigure partition."""
     source_rel = item.get('source_path') or parent_source_path
@@ -221,7 +362,8 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
     record['source_sha256'] = source_hash
     if record.get('state') in {'validated', 'failed', 'skipped_photo'}:
         return
-    if record['attempts'] and record['attempts'][-1].get('validation_status') not in {'major_issue', 'render_error'}:
+    if (record['attempts'] and not record.pop('composite_child_retry', False)
+            and record['attempts'][-1].get('validation_status') not in {'major_issue', 'render_error'}):
         raise ValueError('Review the current candidate before trying again')
     if len(record['attempts']) >= MAX_ATTEMPTS:
         raise ValueError('Figure retry limit reached')
@@ -250,12 +392,12 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
         except (ValueError, KeyError, TypeError) as exc:
             png.unlink(missing_ok=True)
             svg.unlink(missing_ok=True)
-            if attempt < MAX_ATTEMPTS:
-                record['attempts'].append({'attempt': attempt, 'source_sha256': source_hash,
-                                           'drawing_method': 'structured', 'validation_status': 'render_error', 'error': str(exc)})
-                record.update(state='needs_retry', generated=False, failed=False, reason=str(exc))
-                return
-            raise
+            record['attempts'].append({'attempt': attempt, 'source_sha256': source_hash,
+                                       'drawing_method': 'structured', 'validation_status': 'render_error',
+                                       'error': str(exc)})
+            record.update(state='needs_retry' if attempt < MAX_ATTEMPTS else 'failed',
+                          generated=False, failed=attempt >= MAX_ATTEMPTS, reason=str(exc))
+            return
         svg_relative = svg.relative_to(base).as_posix()
         method = 'structured'
     else:
@@ -278,7 +420,8 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
     record.pop('reason', None)
 
 
-def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow_hw, font_path):
+def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow_hw, font_path, *,
+                            reuse=None, renderer=None):
     """Once all subfigures are terminal, apply dependency rules and compose the group PNG/SVG."""
     sub_defs = {s['subfigure_id']: s for s in figure['subfigures']}
     sub_recs = record['subfigures']
@@ -286,6 +429,16 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
         return
 
     # 1. Dependency-aware failure propagation (V1.1 Section 5.1)
+    for sr in sub_recs:
+        if sr.pop('dependency_failed', False):
+            prior = _accepted_attempt(sr)
+            definition = sub_defs[sr['subfigure_id']]
+            source = definition.get('source_path') or figure['source_path']
+            if (not prior or list(_verify_evidence(prior, base, source))
+                    or review_candidate(prior, prior.get('review'), base) not in ACCEPTED):
+                raise ValueError(f'{figure["figure_id"]}:{sr["subfigure_id"]}: stale dependency evidence')
+            sr.update(state='validated', failed=False, validated=True)
+            sr.pop('reason', None)
     failed_subs = [sr for sr in sub_recs if sr['state'] in {'failed', 'skipped_photo'}]
     if failed_subs:
         if figure.get('group_dependency') == 'strong' or any(sub_defs[sr['subfigure_id']].get('strong_dependency') for sr in failed_subs):
@@ -298,7 +451,8 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
             for sr in sub_recs:
                 dg = sub_defs[sr['subfigure_id']].get('dependency_group')
                 if dg in broken_groups and sr['state'] == 'validated':
-                    sr.update(state='failed', failed=True, validated=False, reason=f'同依赖组 {dg} 中其他子图失败')
+                    sr.update(state='failed', failed=True, validated=False, dependency_failed=True,
+                              reason=f'同依赖组 {dg} 中其他子图失败')
 
     if all(sr['state'] in {'failed', 'skipped_photo'} for sr in sub_recs):
         record.update(state='failed', failed=True, validated=False, reason='图组全部子图失败或跳过')
@@ -344,6 +498,28 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
     all_structured = all('svg_path' in t for t in tiles) and not partial_fallbacks
     comp_png = output_dir / f'figure-{fid}-group-c{comp_attempt}.png'
     comp_svg = (output_dir / f'figure-{fid}-group-c{comp_attempt}.svg') if all_structured else None
+    renderer = renderer or render_fingerprint(font_path, disallow_hw)
+    key = _definition_key(figure, figure, base, record['source_sha256'], renderer)
+    key['tiles'] = [[tile['subfigure_id'], tile.get('label'), tile['is_original_fallback'],
+                     sha256(tile['png_path']), sha256(tile['svg_path']) if tile.get('svg_path') else None]
+                    for tile in tiles]
+    key['fallback'] = fallback
+    prior_composite = record.get('previous_composite', {})
+    previous = prior_composite.get('entry')
+    previous, previous_base = reuse or (previous, base)
+    accepted = _reuse_candidate(previous, key, figure['source_path'], previous_base, base,
+                                output_dir, f'figure-{fid}-group-reused')
+    if accepted:
+        if prior_composite.get('untouched_ids'):
+            verify_unchanged_regions(local_path(base, prior_composite['png_path']), prior_composite['subfigure_regions'],
+                                     local_path(base, accepted['png_path']), accepted['subfigure_regions'],
+                                     prior_composite['untouched_ids'])
+            accepted['unchanged_regions_verified'] = list(prior_composite['untouched_ids'])
+        if sub_svgs:
+            accepted['subfigure_svgs'] = sub_svgs
+        record['composite_attempts'] = [accepted]
+        record.update(state='validated', validated=True, generated=True, failed=False)
+        return
     comp = compose_group_tiles(tiles, comp_png, output_svg=comp_svg, layout=figure.get('layout'), font_path=font_path)
 
     # If this is a local repair, verify pixel-for-pixel identity of untouched subfigures!
@@ -359,6 +535,7 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
     method = 'hybrid' if len(methods) > 1 or partial_fallbacks else (next(iter(methods)) if methods else 'structured')
     comp_entry = {
         'attempt': comp_attempt,
+        'reuse_key': key,
         'png_path': comp_png.relative_to(base).as_posix(),
         'svg_path': comp_svg.relative_to(base).as_posix() if comp_svg else None,
         'source_sha256': record['source_sha256'],
@@ -370,6 +547,9 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
         'partial_fallbacks': partial_fallbacks,
         'validation_status': 'pending',
     }
+    if comp.get('font_fallback') or any(
+            sr['attempts'][-1].get('font_fallback') for sr in sub_recs if sr['state'] == 'validated'):
+        comp_entry['font_fallback'] = True
     if 'svg_sha256' in comp:
         comp_entry['svg_sha256'] = comp['svg_sha256']
     if sub_svgs:
@@ -378,10 +558,11 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
         comp_entry['unchanged_regions_verified'] = comp['unchanged_regions_verified']
     record.setdefault('composite_attempts', []).append(comp_entry)
     record.update(state='awaiting_composite_validation', generated=True, failed=False)
+    record.pop('composite_retry', None)
 
 
 def generate(document, base, output_dir, *, mode=None, response=None, previous=None, font_path=None,
-             image_fallback=None, disallow_handwriting_fallback=False):
+             image_fallback=None, disallow_handwriting_fallback=False, reuse_from=None):
     choice = plan(document,mode=mode,response=response)
     if choice['status']=='awaiting_confirmation':
         raise ValueError(PROMPT)
@@ -395,7 +576,20 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
               'output_dir':output_dir.relative_to(base).as_posix(),
               'text_hash':fingerprint(text_document(document)),'document':deepcopy(document),'records':[]}
     candidates = figures(document)
+    renderer = render_fingerprint(font_path, disallow_handwriting_fallback) if choice['image_mode'] == 'redraw' else None
+    ledger.update(asset_base=str(base), renderer=renderer, font_path=str(font_path) if font_path else None)
+    reused_records, reuse_base = {}, base
+    reused_defs = {}
+    if reuse_from:
+        old_ledger, reuse_base = load_reuse(reuse_from, base)
+        if old_ledger.get('image_mode') == choice['image_mode']:
+            reused_records = {r['figure_id']: r for r in old_ledger['records']}
+            reused_defs = {f['figure_id']: f for f in figures(old_ledger['document'])}
     if previous:
+        if (previous.get('renderer') is not None and previous['renderer'] != renderer
+                or previous.get('disallow_handwriting_fallback', False) != bool(disallow_handwriting_fallback)):
+            raise ValueError('Retry renderer or handwriting policy changed; start a new run with --reuse-from')
+        check_filled(deepcopy(previous), [], base)
         if (previous.get('task_id')!=ledger['task_id'] or previous.get('image_mode')!=ledger['image_mode']
                 or previous.get('text_hash')!=ledger['text_hash']):
             raise ValueError('A retry cannot change task, mode or completed text')
@@ -403,11 +597,31 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
             raise ValueError('重试不能改变 image_fallback')
         old = {f['figure_id']: _strip_drawings(f) for f in figures(previous['document'])}
         new = {f['figure_id']: _strip_drawings(f) for f in candidates}
-        if old!=new:
+        for record in previous['records']:
+            fid = record['figure_id']
+            if record.get('composite_retry'):
+                for definitions in (old, new):
+                    definitions[fid].pop('layout', None)
+        if old != new:
             raise ValueError('A correction cannot change source understanding or figure association')
-    old_records = {r['figure_id']:r for r in previous['records']} if previous else {}
+        previous_defs = {f['figure_id']: f for f in figures(previous['document'])}
+        allowed = set(previous.get('needs_retry', []))
+        composite_targets = {r['figure_id'] for r in previous['records'] if r.get('composite_retry')}
+        for figure in candidates:
+            fid = figure['figure_id']
+            old_figure = previous_defs[fid]
+            if figure.get('drawing') != old_figure.get('drawing') and fid not in allowed:
+                raise ValueError(f'{fid} is outside the retry targets')
+            for before, after in zip(old_figure.get('subfigures', []), figure.get('subfigures', [])):
+                sid = after['subfigure_id']
+                if (before.get('drawing') != after.get('drawing')
+                        and f'{fid}:{sid}' not in allowed and fid not in composite_targets):
+                    raise ValueError(f'{fid}:{sid} is outside the retry targets')
+    old_records = {r['figure_id']: r for r in previous['records']} if previous else {}
     for figure in candidates:
         fid = figure['figure_id']
+        reusable = reused_records.get(fid, {})
+        prior_def = reused_defs.get(fid, {})
         record = deepcopy(old_records.get(fid,{'figure_id':fid,'figure_type':figure['figure_type'],
             'source_page':figure['source_page'],'source_bbox':figure['source_bbox'],
             'parent_block_id':figure['parent_block_id'],'figure_group_id':figure.get('figure_group_id'),
@@ -420,6 +634,10 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                 if record.get('source_sha256',source_hash)!=source_hash:
                     raise ValueError('Original figure changed during the task')
                 record.update(state='skipped_photo',source_sha256=source_hash)
+                key = _definition_key(figure, figure, base, source_hash, renderer)
+                record.update(reuse_key=key, source_path=figure['source_path'])
+                record['reused'] = fallback == 'original' and _reuse_original(
+                    reusable, key, base, reuse_base, output_dir=output_dir, fid=fid, record=record)
             except (ValueError,KeyError,TypeError,OSError) as exc:
                 record.update(state='failed',failed=True,reason=str(exc))
             continue
@@ -433,13 +651,20 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                 raise ValueError('Original figure changed during the task')
             record['source_sha256'] = source_hash
             if ledger['image_mode']=='preserve':
-                record.update(state='preserved',output_path=figure['source_path'])
+                key = _definition_key(figure, figure, base, source_hash, renderer)
+                record.update(state='preserved', output_path=figure['source_path'],
+                              source_path=figure['source_path'], reuse_key=key)
+                record['reused'] = _reuse_original(reusable, key, base, reuse_base, output_dir=output_dir,
+                                                   fid=fid, record=record)
                 continue
             if record.get('state') in {'validated','failed'}:
                 continue
             if figure.get('subfigures'):
                 record['is_group'] = True
                 old_subs = {s['subfigure_id']: s for s in record.get('subfigures', [])}
+                reuse_subs = {s['subfigure_id']: s for s in reusable.get('subfigures', [])}
+                prior_subs = {s['subfigure_id']: s for s in prior_def.get('subfigures', [])}
+                retry_subs = {s['subfigure_id']: s for s in previous_defs[fid].get('subfigures', [])} if previous else {}
                 sub_records = []
                 for sub in figure['subfigures']:
                     sid = sub['subfigure_id']
@@ -449,8 +674,17 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                         'understood': False, 'redrawable': False,
                         'generated': False, 'validated': False, 'failed': False, 'attempts': [],
                     }))
+                    if record.get('composite_retry') and retry_subs[sid].get('drawing') != sub.get('drawing'):
+                        if len(sr['attempts']) >= MAX_ATTEMPTS:
+                            raise ValueError(f'{fid}:{sid}: subfigure retry budget exhausted')
+                        sr.update(state='needs_retry', validated=False, composite_child_retry=True)
+                    old_source = prior_subs.get(sid, {}).get('source_path') or prior_def.get('source_path')
                     try:
-                        _generate_one_item(sub, sr, fid, sid, base, output_dir, font_path, figure['source_path'])
+                        candidate = _accepted_attempt(reuse_subs.get(sid))
+                        if candidate and (not old_source or list(_verify_evidence(candidate, reuse_base, old_source))):
+                            candidate = None
+                        _generate_or_reuse(sub, sr, figure, base, output_dir, font_path, renderer,
+                                           (candidate, reuse_base))
                     except (ValueError, KeyError, TypeError, OSError) as exc:
                         sr.update(state='failed', failed=True, reason=str(exc))
                     sub_records.append(sr)
@@ -461,203 +695,302 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                     record.update(state='needs_retry', generated=False, failed=False,
                                   reason='; '.join(f'{sr["subfigure_id"]}: {sr.get("reason")}' for sr in sub_records if sr['state'] == 'needs_retry'))
                 else:
-                    _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow_handwriting_fallback, font_path)
+                    candidate = _accepted_attempt(reusable, 'composite_attempts')
+                    if candidate and list(_verify_evidence(candidate, reuse_base, prior_def['source_path'])):
+                        candidate = None
+                    _compose_group_if_ready(figure, record, base, output_dir, fallback,
+                                            disallow_handwriting_fallback, font_path, renderer=renderer,
+                                            reuse=(candidate, reuse_base) if candidate else None)
             else:
-                _generate_one_item(figure, record, fid, None, base, output_dir, font_path, figure['source_path'])
+                candidate = _accepted_attempt(reusable)
+                if candidate and list(_verify_evidence(candidate, reuse_base, prior_def['source_path'])):
+                    candidate = None
+                _generate_or_reuse(figure, record, figure, base, output_dir, font_path, renderer,
+                                   (candidate, reuse_base))
         except (ValueError,KeyError,TypeError,OSError) as exc:
             record.update(state='failed',failed=True,reason=str(exc))
+    ledger.update(figure_activity(ledger))
     return ledger
 
 
+def allowed_statuses(entry):
+    return list(REVIEW_STATUSES[1:] if entry.get('font_fallback') else REVIEW_STATUSES)
+
+
+class ReviewSubmissionError(ValueError):
+    """A recoverable review submission failure, with an optional invalidated ledger."""
+
+    def __init__(self, errors, *, ledger=None):
+        self.errors = errors
+        self.ledger = ledger
+        super().__init__('; '.join(f"{e['figure_id']} {e['field']}: {e['reason']}" for e in errors))
+
+    def payload(self):
+        return {'kind': 'evidence_changed' if self.ledger is not None else 'invalid_review',
+                'issues': self.errors}
+
+
+def review_key(row):
+    return (row.get('figure_id'), row.get('subfigure_id'), row.get('attempt'),
+            row.get('scope') == 'group')
+
+
+def _review_rows(ledger):
+    """Yield the source, current attempt, and owning records for pending/accepted evidence."""
+    definitions = {f['figure_id']: f for f in figures(ledger['document'])}
+    for parent in ledger['records']:
+        fid = parent['figure_id']
+        definition = definitions[fid]
+        source = definition.get('source_path')
+        if parent.get('is_group'):
+            sub_sources = {s['subfigure_id']: s.get('source_path') or source
+                           for s in definition['subfigures']}
+            for sub in parent['subfigures']:
+                sid = sub['subfigure_id']
+                if sub['state'] in {'awaiting_validation', 'validated'}:
+                    entry = sub['attempts'][-1]
+                    yield (fid, sid, entry['attempt'], False), sub_sources[sid], entry, sub, parent
+            if parent['state'] in {'awaiting_composite_validation', 'validated'}:
+                entry = parent['composite_attempts'][-1]
+                yield (fid, None, entry['attempt'], True), source, entry, parent, parent
+        elif parent['state'] in {'awaiting_validation', 'validated'}:
+            entry = parent['attempts'][-1]
+            yield (fid, None, entry['attempt'], False), source, entry, parent, parent
+
+
 def review_template(ledger):
-    """Prefill hashes for awaiting attempts (both single figures and subfigure/composite levels)."""
-    defs = {f['figure_id']: f for f in figures(ledger['document'])}
     rows = []
-    for record in ledger['records']:
-        fid = record['figure_id']
-        fdef = defs[fid]
-        if record.get('is_group'):
-            if record.get('state') == 'awaiting_validation':
-                sub_defs = {s['subfigure_id']: s for s in fdef['subfigures']}
-                for sr in record.get('subfigures', []):
-                    if sr.get('state') != 'awaiting_validation':
-                        continue
-                    sid = sr['subfigure_id']
-                    entry = sr['attempts'][-1]
-                    row = {'figure_id': fid, 'subfigure_id': sid, 'attempt': entry['attempt']}
-                    row.update({k: entry[k] for k in ('source_sha256', 'png_sha256', 'svg_sha256') if k in entry})
-                    row.update(reviewed_by='host_vision', status=None, notes=[], checks={check: None for check in CHECKS})
-                    if entry.get('font_fallback'):
-                        row['font_fallback'] = True
-                        row['notes'].append('font_fallback: 标注未使用衬线字体，状态最高为 minor_issue')
-                    src_rel = sub_defs[sid].get('source_path') or fdef['source_path']
-                    row['view_files'] = {'source': src_rel, 'png': entry['png_path']}
-                    if entry.get('svg_path'):
-                        row['view_files']['svg'] = entry['svg_path']
-                    rows.append(row)
-            elif record.get('state') == 'awaiting_composite_validation':
-                entry = record['composite_attempts'][-1]
-                row = {'figure_id': fid, 'subfigure_id': None, 'scope': 'group', 'attempt': entry['attempt']}
-                row.update({k: entry[k] for k in ('source_sha256', 'png_sha256', 'svg_sha256') if k in entry})
-                row.update(reviewed_by='host_vision', status=None, notes=[], checks={check: None for check in CHECKS})
-                row['view_files'] = {'source': fdef['source_path'], 'png': entry['png_path']}
-                if entry.get('svg_path'):
-                    row['view_files']['svg'] = entry['svg_path']
-                rows.append(row)
+    for (fid, sid, attempt, group), source, entry, record, _ in _review_rows(ledger):
+        if record['state'] == 'validated':
             continue
-        if record.get('state')!='awaiting_validation': continue
-        entry = record['attempts'][-1]
-        row = {'figure_id':fid,'attempt':entry['attempt']}
-        row.update({k:entry[k] for k in ('source_sha256','png_sha256','svg_sha256') if k in entry})
-        row.update(reviewed_by='host_vision',status=None,notes=[],checks={check:None for check in CHECKS})
+        row = {'figure_id': fid, 'attempt': attempt, 'reviewed_by': 'host_vision',
+               'status': None, 'notes': [], 'checks': dict.fromkeys(CHECKS),
+               'allowed_statuses': allowed_statuses(entry),
+               'view_files': {'source': source, 'png': entry['png_path']}}
+        if sid is not None or group:
+            row['subfigure_id'] = sid
+        if group:
+            row['scope'] = 'group'
+        for name in ('source_sha256', 'png_sha256', 'svg_sha256'):
+            if name in entry:
+                row[name] = entry[name]
+        if entry.get('svg_path'):
+            row['view_files']['svg'] = entry['svg_path']
         if entry.get('font_fallback'):
-            # REQUIREMENTS 25.1: serif label fonts were unavailable; the review may be minor_issue at best.
             row['font_fallback'] = True
-            row['notes'].append('font_fallback: 标注未使用衬线字体，状态最高为 minor_issue')
-        # view_files only points at what must be looked at; review_candidate never reads it.
-        row['view_files'] = {'source':fdef['source_path'],'png':entry['png_path']}
-        if entry.get('svg_path'): row['view_files']['svg'] = entry['svg_path']
+            row['notes'].append('font_fallback: review status is capped at minor_issue')
         rows.append(row)
-    return {'reviews':rows}
+    return {'reviews': rows}
+
+
+def _review_error(key, entry, field, reason):
+    fid, sid, attempt, group = key
+    return {'figure_id': f'{fid}:{sid}' if sid else fid, 'attempt': attempt,
+            'scope': 'group' if group else 'figure', 'field': field, 'reason': reason,
+            'allowed_statuses': allowed_statuses(entry)}
+
+
+def _submission_checks(entry, row):
+    yield from ((key, 'must match the ledger SHA-256') for key in
+                ('source_sha256', 'png_sha256', 'svg_sha256')
+                if (key != 'svg_sha256' or key in entry or key in row or entry.get('svg_path'))
+                and (not entry.get(key) or row.get(key) != entry.get(key)))
+    if row.get('reviewed_by') != 'host_vision':
+        yield 'reviewed_by', 'must attest host_vision comparison'
+    if not isinstance(row.get('notes'), list):
+        yield 'notes', 'must be a list'
+    status, checks = row.get('status'), row.get('checks')
+    if status not in allowed_statuses(entry):
+        yield 'status', ('font_fallback requires minor_issue or a failing assessment'
+                         if status == 'pass' else 'must name an allowed review status')
+    if not isinstance(checks, dict) or set(checks) != set(CHECKS):
+        yield 'checks', f'must contain exactly {len(CHECKS)} critical checks'
+    else:
+        for name, value in checks.items():
+            if type(value) is not bool:
+                yield f'checks.{name}', 'must be true or false'
+            elif not value and status in ('pass', 'minor_issue'):
+                yield f'checks.{name}', 'a failed critical check cannot pass'
+
+
+def _verify_evidence(entry, base, source=None):
+    files = [('png_sha256', entry.get('png_path')), ('svg_sha256', entry.get('svg_path'))]
+    if source is not None:
+        files.insert(0, ('source_sha256', source))
+    for key, name in files:
+        if key in entry:
+            try:
+                if sha256(local_path(base, name)) == entry[key]:
+                    continue
+            except (ValueError, OSError):
+                pass
+            yield key, 'file missing or changed; restore the recorded bytes or regenerate from verified source'
 
 
 def review_candidate(entry, review, base):
-    if not isinstance(review,dict) or review.get('attempt')!=entry['attempt']:
+    if not isinstance(review, dict) or type(review.get('attempt')) is not int or review['attempt'] != entry['attempt']:
         raise ValueError('Review must identify the generated attempt')
-    for key,path_key in (('source_sha256',None),('png_sha256','png_path'),('svg_sha256','svg_path')):
-        if key not in entry: continue
-        if review.get(key)!=entry[key]:
-            raise ValueError('Visual review does not match '+key)
-        if path_key and sha256(local_path(base,entry[path_key]))!=entry[key]:
-            raise ValueError('Candidate file changed after review')
-    status = review.get('status')
-    if status not in {'pass','minor_issue','major_issue','unreliable'}:
-        raise ValueError('Unknown visual validation status')
-    checks = review.get('checks',{})
-    if set(checks)!=set(CHECKS) or any(type(v) is not bool for v in checks.values()):
-        raise ValueError('Visual review must explicitly assess every critical check')
-    if review.get('reviewed_by')!='host_vision' or not isinstance(review.get('notes'),list):
-        raise ValueError('Review must come from host comparison of original and candidate')
-    if status in {'pass','minor_issue'} and not all(checks.values()):
-        raise ValueError('Critical visual failures cannot pass as minor issues')
-    if entry.get('font_fallback') and status=='pass':
-        raise ValueError('标注字体已降级（font_fallback），复核状态最高为 minor_issue')
+    findings = [*_submission_checks(entry, review), *_verify_evidence(entry, base)]
+    if findings:
+        field, reason = findings[0]
+        raise ValueError(f'{field}: {reason}')
     if not entry.get('contains_original_fallback'):
-        check_black_white(local_path(base,entry['png_path']))
-    return status
+        check_black_white(local_path(base, entry['png_path']))
+    if entry.get('svg_path'):
+        safe_svg(local_path(base, entry['svg_path']))
+    return review['status']
+
+
+def check_filled(ledger, reviews, base):
+    """Validate all rows before accepting any. Repeated accepted rows must agree with their saved receipt."""
+    rows = reviews.get('reviews') if isinstance(reviews, dict) else reviews
+    if not isinstance(rows, list):
+        raise ReviewSubmissionError([_review_error((None, None, None, False), {}, 'reviews', 'must be a list')])
+    current = {key: (source, entry, record, parent)
+               for key, source, entry, record, parent in _review_rows(ledger)}
+    submitted, errors = {}, []
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get('figure_id'), str)
+                or (row.get('subfigure_id') is not None and not isinstance(row['subfigure_id'], str))
+                or type(row.get('attempt')) is not int or row.get('scope') not in (None, 'group')):
+            errors.append(_review_error((row.get('figure_id') if isinstance(row, dict) else None,
+                                         None, None, False), {}, 'identity', 'invalid figure, scope or attempt'))
+            continue
+        key = review_key(row)
+        match = current.get(key)
+        if match is None or key in submitted:
+            errors.append(_review_error(key, {}, 'identity', 'unknown, stale or duplicate review'))
+            continue
+        _, entry, record, _ = match
+        submitted[key] = row
+        errors.extend(_review_error(key, entry, field, reason)
+                      for field, reason in _submission_checks(entry, row))
+        if record['state'] == 'validated' and any(
+                row.get(field) != entry.get('review', {}).get(field) for field in ('status', 'notes', 'checks')):
+            errors.append(_review_error(key, entry, 'review', 'an accepted receipt cannot be rewritten'))
+    if errors:
+        raise ReviewSubmissionError(errors)
+
+    invalid = []
+    affected_groups = {}
+    for key, (source, entry, record, parent) in current.items():
+        changed = list(_verify_evidence(entry, base, source))
+        if not changed and record['state'] == 'validated':
+            receipt = entry.get('review')
+            if not isinstance(receipt, dict) or review_key(receipt) != key:
+                changed = [('review', 'stored review identity is invalid')]
+            else:
+                changed = list(_submission_checks(entry, receipt))
+                if receipt.get('status') not in ACCEPTED:
+                    changed.append(('status', 'stored review was never accepted'))
+        if not changed:
+            try:
+                if not entry.get('contains_original_fallback'):
+                    check_black_white(local_path(base, entry['png_path']))
+                if entry.get('svg_path'):
+                    safe_svg(local_path(base, entry['svg_path']))
+            except (ValueError, OSError) as exc:
+                changed = [('candidate', str(exc))]
+        if changed:
+            invalid.extend(_review_error(key, entry, field, reason) for field, reason in changed)
+            entry['validation_status'] = 'evidence_changed'
+            entry.pop('review', None)
+            record['validated'] = False
+            record['state'] = 'awaiting_composite_validation' if key[3] else 'awaiting_validation'
+            if parent is not record:
+                affected_groups[parent['figure_id']] = parent
+    for parent in affected_groups.values():
+        parent.update(state='awaiting_validation', validated=False)
+        for composite in parent.get('composite_attempts', [])[-1:]:
+            composite['validation_status'] = 'evidence_changed'
+            composite.pop('review', None)
+            parent['recheck_composite'] = True
+    if invalid:
+        ledger['status'] = 'awaiting_validation'
+        ledger['pending_reviews'] = [f"{row['figure_id']}:{row['subfigure_id']}" if row.get('subfigure_id')
+                                     else row['figure_id'] for row in review_template(ledger)['reviews']]
+        raise ReviewSubmissionError(invalid, ledger=ledger)
+    return submitted
+
+
+def failed_figures(ledger):
+    return [key for record in ledger['records']
+            for key in ([record['figure_id']] if record.get('failed') else []) +
+            [f"{record['figure_id']}:{sub['subfigure_id']}" for sub in record.get('subfigures', [])
+             if sub.get('failed')]]
 
 
 def complete(ledger, reviews, base, *, font_path=None):
     ledger = deepcopy(ledger)
     base = Path(base).resolve()
-    rows = reviews.get('reviews',[]) if isinstance(reviews,dict) else reviews
-    if not isinstance(rows,list): raise ValueError('Reviews must be a list')
-    review_map = {}
-    for row in rows:
-        key = (row['figure_id'], row.get('subfigure_id'), row['attempt'])
-        if key in review_map: raise ValueError('Duplicate review')
-        review_map[key]=row
-    pending,retries = [],[]
-    definitions = {f['figure_id']:f for f in figures(ledger['document'])}
-    fallback = ledger.get('image_fallback','placeholder')
+    review_map = check_filled(ledger, reviews, base)
+    pending, retries = [], []
+    definitions = {f['figure_id']: f for f in figures(ledger['document'])}
+    fallback = ledger.get('image_fallback', 'placeholder')
     disallow_hw = ledger.get('disallow_handwriting_fallback', False)
-    out_dir = local_path(base, ledger['output_dir']) if ledger.get('output_dir') else (base / 'images')
+    if font_path is None:
+        font_path = ledger.get('font_path')
+    out_dir = local_path(base, ledger['output_dir']) if ledger.get('output_dir') else base / 'images'
+
+    def apply(record, entry, key):
+        fid, sid, _, _ = key
+        label = f'{fid}:{sid}' if sid else fid
+        row = review_map.get(key)
+        if row is None:
+            pending.append(label)
+            return
+        status = row['status']
+        entry.update(validation_status=status, review=deepcopy(row))
+        if status in ACCEPTED:
+            record.update(state='validated', validated=True, failed=False)
+        elif status == 'major_issue' and entry['attempt'] < MAX_ATTEMPTS:
+            record.update(state='needs_retry', validated=False, reason='Visual review: ' + status)
+            retries.append(label)
+        else:
+            record.update(state='failed', failed=True, validated=False, reason='Visual review: ' + status)
 
     for record in ledger['records']:
         fid = record['figure_id']
-        fdef = definitions[fid]
+        state = record['state']
+        if state == 'needs_retry' and (not record.get('is_group') or record.get('composite_retry') and not any(
+                sub['state'] == 'needs_retry' for sub in record.get('subfigures', []))):
+            retries.append(fid)
+            continue
         if record.get('is_group'):
-            if record['state'] in {'ignored', 'preserved', 'failed', 'skipped_photo', 'validated'}:
-                continue
-            sub_defs = {s['subfigure_id']: s for s in fdef['subfigures']}
-            if record['state'] in {'awaiting_validation', 'needs_retry'}:
-                for sr in record['subfigures']:
-                    sid = sr['subfigure_id']
-                    if sr['state'] not in {'awaiting_validation', 'needs_retry', 'validated'}:
-                        continue
-                    entry = sr['attempts'][-1]
-                    if sr['state'] == 'needs_retry' and entry.get('validation_status') == 'render_error':
+            if state in {'awaiting_validation', 'needs_retry', 'pending'}:
+                for sub in record['subfigures']:
+                    sid = sub['subfigure_id']
+                    if sub['state'] == 'needs_retry':
                         retries.append(f'{fid}:{sid}')
-                        continue
-                    review = review_map.get((fid, sid, entry['attempt']))
-                    if review is None and sr['state'] == 'validated':
-                        review = entry['review']
-                    if review is None:
-                        pending.append(f'{fid}:{sid}')
-                        continue
-                    try:
-                        src_rel = sub_defs[sid].get('source_path') or fdef['source_path']
-                        if sha256(image_source(base, src_rel)) != sr['source_sha256']:
-                            raise ValueError('Original source changed before visual review')
-                        status = review_candidate(entry, review, base)
-                        entry.update(validation_status=status, review=deepcopy(review))
-                        if status in {'pass', 'minor_issue'}:
-                            sr.update(state='validated', validated=True, failed=False)
-                        elif status == 'major_issue' and len(sr['attempts']) < MAX_ATTEMPTS:
-                            sr.update(state='needs_retry', validated=False)
-                            retries.append(f'{fid}:{sid}')
-                        else:
-                            sr.update(state='failed', failed=True, validated=False, reason='Visual review: ' + status)
-                    except (ValueError, OSError, KeyError, TypeError) as exc:
-                        sr.update(state='failed', failed=True, validated=False, reason=str(exc))
-                if any(sr['state'] == 'awaiting_validation' for sr in record['subfigures']):
+                    elif sub['state'] == 'awaiting_validation':
+                        entry = sub['attempts'][-1]
+                        apply(sub, entry, (fid, sid, entry['attempt'], False))
+                states = {sub['state'] for sub in record['subfigures']}
+                if 'awaiting_validation' in states:
                     record['state'] = 'awaiting_validation'
                     continue
-                if any(sr['state'] == 'needs_retry' for sr in record['subfigures']):
+                if 'needs_retry' in states:
                     record['state'] = 'needs_retry'
                     continue
                 try:
-                    _compose_group_if_ready(fdef, record, base, out_dir, fallback, disallow_hw, font_path)
-                except (ValueError, OSError, KeyError, TypeError) as exc:
-                    record.update(state='failed', failed=True, validated=False, reason=str(exc))
-                    continue
-
-            if record['state'] == 'awaiting_composite_validation':
-                comp_entry = record['composite_attempts'][-1]
-                review = review_map.get((fid, None, comp_entry['attempt']))
-                if review is None:
-                    pending.append(fid)
-                    continue
-                try:
-                    if sha256(image_source(base, fdef['source_path'])) != record['source_sha256']:
-                        raise ValueError('Original source changed before visual review')
-                    status = review_candidate(comp_entry, review, base)
-                    comp_entry.update(validation_status=status, review=deepcopy(review))
-                    if status in {'pass', 'minor_issue'}:
-                        record.update(state='validated', validated=True, failed=False)
+                    if record.pop('recheck_composite', False) and states == {'validated'}:
+                        record['state'] = 'awaiting_composite_validation'
                     else:
-                        record.update(state='failed', failed=True, validated=False, reason='Composite review: ' + status)
+                        _compose_group_if_ready(definitions[fid], record, base, out_dir, fallback, disallow_hw,
+                                                font_path, renderer=ledger.get('renderer'))
                 except (ValueError, OSError, KeyError, TypeError) as exc:
                     record.update(state='failed', failed=True, validated=False, reason=str(exc))
-            continue
-
-        if record['state'] not in {'awaiting_validation','needs_retry','validated'}: continue
-        entry = record['attempts'][-1]
-        if record['state']=='needs_retry' and entry.get('validation_status')=='render_error':
-            retries.append(fid)
-            continue
-        review = review_map.get((fid, None, entry['attempt']))
-        if review is None and record['state']=='validated': review=entry['review']
-        if review is None:
-            pending.append(fid)
-            continue
-        try:
-            source = image_source(base,fdef['source_path'])
-            if sha256(source)!=record['source_sha256']:
-                raise ValueError('Original source changed before visual review')
-            status = review_candidate(entry,review,base)
-            entry.update(validation_status=status,review=deepcopy(review))
-            if status in {'pass','minor_issue'}:
-                record.update(state='validated',validated=True,failed=False)
-            elif status=='major_issue' and len(record['attempts'])<MAX_ATTEMPTS:
-                record.update(state='needs_retry',validated=False)
-                retries.append(fid)
-            else:
-                record.update(state='failed',failed=True,validated=False,reason='Visual review: '+status)
-        except (ValueError,OSError,KeyError,TypeError) as exc:
-            record.update(state='failed',failed=True,validated=False,reason=str(exc))
+            if record['state'] == 'awaiting_composite_validation':
+                entry = record['composite_attempts'][-1]
+                apply(record, entry, (fid, None, entry['attempt'], True))
+                if record['state'] == 'needs_retry':
+                    record['composite_retry'] = True
+        elif state == 'awaiting_validation':
+            entry = record['attempts'][-1]
+            apply(record, entry, (fid, None, entry['attempt'], False))
     ledger['pending_reviews'],ledger['needs_retry'] = pending,retries
     ledger['status'] = 'awaiting_validation' if pending else 'needs_retry' if retries else 'completed'
+    ledger.update(figure_activity(ledger))
     if pending or retries: return None,ledger
     result = deepcopy(ledger['document'])
     result.pop('figure_task')
@@ -683,6 +1016,11 @@ def complete(ledger, reviews, base, *, font_path=None):
                     if not record.get('source_sha256') or current!=record['source_sha256']:
                         raise ValueError('原图在回退前被修改或无法核对')
                     block.pop('svg_path',None)
+                    if record.get('output_path'):
+                        copied = image_source(base, record['output_path'])
+                        if sha256(copied) != current:
+                            raise ValueError('Copied original figure changed')
+                        block['path'] = record['output_path']
                     block['fallback'] = {'reason':reason,'source_sha256':current}
                     blocks.append(block)
                     used_fallback.append(record['figure_id'])
@@ -702,6 +1040,11 @@ def complete(ledger, reviews, base, *, font_path=None):
             blocks.append(placeholder)
             continue
         if record['state']=='preserved':
+            if record.get('output_path') != fdef['source_path'] and record.get('output_path'):
+                image = image_source(base, record['output_path'])
+                if sha256(image) != record['source_sha256']:
+                    raise ValueError(f'{record["figure_id"]}: preserved copy changed')
+                block['path'] = record['output_path']
             blocks.append(block)
         elif record['state']=='validated':
             entry = record['composite_attempts'][-1] if record.get('is_group') else record['attempts'][-1]
@@ -735,7 +1078,7 @@ def complete(ledger, reviews, base, *, font_path=None):
 
 
 def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawings=None,
-                   fact_correction=None, font_path=None):
+                   fact_correction=None, font_path=None, updated_layouts=None):
     """Create a new task-version ledger repairing only specified figure/subfigure targets (V1.1 Section 5.2).
 
     - Untouched figures and untouched subfigures reuse their validated outputs directly without regenerating.
@@ -747,10 +1090,15 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
     if not targets:
         raise ValueError('局部返修必须指定至少一个目标（figure_id 或 figure_id:subfigure_id）')
     updated_drawings = updated_drawings or {}
+    updated_layouts = updated_layouts or {}
+    if not (set(updated_drawings) | set(updated_layouts)) <= set(targets):
+        raise ValueError('Patch may only change the requested repair targets')
     base, output_dir = Path(base).resolve(), Path(output_dir).resolve()
     if not output_dir.is_relative_to(base):
         raise ValueError('Keep generated figures inside the input directory')
 
+    check_filled(deepcopy(previous_ledger), [], base)
+    renderer = render_fingerprint(font_path, previous_ledger.get('disallow_handwriting_fallback', False))
     doc = deepcopy(previous_ledger['document'])
     fig_map = {f['figure_id']: f for f in doc['figure_task']['figures']}
     rec_map = {r['figure_id']: deepcopy(r) for r in previous_ledger['records']}
@@ -765,8 +1113,12 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
             subs = {s['subfigure_id'] for s in fig_map[fid].get('subfigures', [])}
             if sid not in subs:
                 raise ValueError(f'局部返修子图目标不存在：{target}')
+            if fid in parsed and parsed[fid] is None:
+                raise ValueError(f'Overlapping repair targets: {fid}, {target}')
             parsed.setdefault(fid, set()).add(sid)
         else:
+            if fid in parsed:
+                raise ValueError(f'Overlapping repair targets: {fid}')
             parsed[fid] = None
 
     if fact_correction is not None:
@@ -781,7 +1133,8 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
 
     new_version = int(previous_ledger.get('task_version', 1)) + 1
     new_ledger = {
-        'schema_version': 1,
+        'schema_version': 1, 'asset_base': str(base), 'renderer': renderer,
+        'font_path': str(font_path) if font_path else None,
         'task_id': previous_ledger['task_id'],
         'task_version': new_version,
         'parent_task_version': int(previous_ledger.get('task_version', 1)),
@@ -803,20 +1156,31 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
         record = rec_map[fid]
         new_ledger['records'].append(record)
         if fid not in parsed:
+            for item in [record, *record.get('subfigures', [])]:
+                for field in ('attempts', 'composite_attempts'):
+                    if _accepted_attempt(item, field):
+                        item[field][-1]['reused'] = True
             continue  # Untouched figure: keep validated record verbatim
 
         sub_targets = parsed[fid]
-        if sub_targets is not None:
+        if record.get('is_group'):
+            if fid in updated_drawings:
+                raise ValueError('Patch group layout at the parent, or drawing at a named subfigure')
+            if fid in updated_layouts:
+                figure['layout'] = deepcopy(updated_layouts[fid])
+            sub_targets = sub_targets or set()
+
             if not record.get('is_group'):
                 raise ValueError(f'插图 {fid} 不是图组，不能按子图返修')
             prev_comp_entry = record['composite_attempts'][-1] if record.get('composite_attempts') else None
             untouched = [sr['subfigure_id'] for sr in record['subfigures']
-                         if sr['subfigure_id'] not in sub_targets and sr['state'] == 'validated']
+                         if sr['subfigure_id'] not in sub_targets and (sr['state'] == 'validated' or sr.get('dependency_failed'))]
             if prev_comp_entry:
                 record['previous_composite'] = {
                     'png_path': prev_comp_entry['png_path'],
                     'subfigure_regions': prev_comp_entry['subfigure_regions'],
                     'untouched_ids': untouched,
+                    'entry': prev_comp_entry,
                 }
             record['composite_attempts'] = []
             record.update(state='pending', validated=False, failed=False)
@@ -824,7 +1188,9 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
             for sr in record['subfigures']:
                 sid = sr['subfigure_id']
                 if sid not in sub_targets:
-                    continue  # Untouched subfigure: NEVER regenerate!
+                    if _accepted_attempt(sr):
+                        sr['attempts'][-1]['reused'] = True
+                    continue
                 tkey = f'{fid}:{sid}'
                 sdef = sub_def_map[sid]
                 if fact_correction and tkey in fact_correction['updates']:
@@ -840,8 +1206,9 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                     sdef['drawing'] = deepcopy(updated_drawings[tkey])
                 sr.update(state='pending', validated=False, failed=False, generated=False, attempts=[])
                 sr.pop('reason', None)
+                sr.pop('dependency_failed', None)
                 try:
-                    _generate_one_item(sdef, sr, fid, sid, base, output_dir, font_path, figure['source_path'])
+                    _generate_or_reuse(sdef, sr, figure, base, output_dir, font_path, renderer)
                 except (ValueError, KeyError, TypeError, OSError) as exc:
                     sr.update(state='failed', failed=True, reason=str(exc))
             if any(sr['state'] == 'awaiting_validation' for sr in record['subfigures']):
@@ -850,8 +1217,10 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                 record['state'] = 'needs_retry'
             else:
                 _compose_group_if_ready(figure, record, base, output_dir, new_ledger['image_fallback'],
-                                        new_ledger['disallow_handwriting_fallback'], font_path)
+                                        new_ledger['disallow_handwriting_fallback'], font_path, renderer=renderer)
         else:
+            if sub_targets or fid in updated_layouts:
+                raise ValueError(f'{fid} is not a group')
             if fact_correction and fid in fact_correction['updates']:
                 old_ver = int((figure.get('understanding') or {}).get('fact_version', 1))
                 new_u = deepcopy(fact_correction['updates'][fid])
@@ -866,9 +1235,10 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
             record.update(state='pending', validated=False, failed=False, generated=False, attempts=[])
             record.pop('reason', None)
             try:
-                _generate_one_item(figure, record, fid, None, base, output_dir, font_path, figure['source_path'])
+                _generate_or_reuse(figure, record, figure, base, output_dir, font_path, renderer)
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 record.update(state='failed', failed=True, reason=str(exc))
+    new_ledger.update(figure_activity(new_ledger))
     return new_ledger
 
 
@@ -887,6 +1257,8 @@ def main():
         elif command=='generate':
             p.add_argument('--output-dir',required=True)
             p.add_argument('--ledger',required=True)
+            p.add_argument('--reuse-from')
+            p.add_argument('--disallow-handwriting-fallback', action='store_true')
             p.add_argument('--previous',help='Reviewed ledger of the first failed attempt')
             p.add_argument('--font',help='Font supporting the original labels')
             p.add_argument('--review-template',help='Also write a review template with prefilled hashes and null judgements')
@@ -909,7 +1281,8 @@ def main():
         if args.review_template and Path(args.review_template).exists(): raise FileExistsError(args.review_template)
         previous=json.loads(Path(args.previous).read_text(encoding='utf-8')) if args.previous else None
         ledger=generate(document,source.parent,args.output_dir,mode=args.image_mode,response=args.response,
-                        previous=previous,font_path=args.font,image_fallback=args.image_fallback)
+                        previous=previous,font_path=args.font,image_fallback=args.image_fallback,
+                        reuse_from=args.reuse_from, disallow_handwriting_fallback=args.disallow_handwriting_fallback)
         write_json(args.ledger,ledger)
         if args.review_template: write_json(args.review_template,review_template(ledger))
         print(json.dumps({'ledger':args.ledger,'states':{r['figure_id']:r['state'] for r in ledger['records']}},ensure_ascii=False))
@@ -921,8 +1294,14 @@ def main():
         if ledger['task_id']!=document['figure_task']['task_id'] or ledger['text_hash']!=fingerprint(text_document(document)):
             raise ValueError('Ledger does not match the current task')
         reviews=json.loads(Path(args.reviews).read_text(encoding='utf-8'))
-        result,ledger=complete(ledger,reviews,source.parent)
-        write_json(args.next_ledger,ledger)
+        try:
+            result,ledger=complete(ledger,reviews,source.parent)
+        except ReviewSubmissionError as exc:
+            if exc.ledger is not None:
+                replace_atomic(args.next_ledger, exc.ledger)
+            print(json.dumps(exc.payload(), ensure_ascii=False))
+            sys.exit(1)
+        replace_atomic(args.next_ledger, ledger)
         if result is not None: write_json(args.output,result)
         print(json.dumps({'status':ledger['status'],'needs_retry':ledger['needs_retry'],'pending_reviews':ledger['pending_reviews'],
                           'output':args.output if result is not None else None},ensure_ascii=False))
