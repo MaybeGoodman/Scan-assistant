@@ -118,7 +118,7 @@ class FigureReviewTests(WorkDirectory):
         _, fixed = figures.complete(fixed, fill(figures.review_template(fixed)), self.root)
         self.assertEqual(fixed['records'][0]['subfigures'][0]['state'], 'validated')
         _, fixed = figures.complete(fixed, fill(figures.review_template(fixed)), self.root)
-        broken = self.root / fixed['records'][0]['subfigures'][1]['attempts'][-1]['png_path']
+        broken = self.root / fixed['records'][0]['subfigures'][1]['attempts'][-1]['svg_path']
         broken.unlink()
         with self.assertRaises(figures.ReviewSubmissionError) as caught:
             figures.complete(fixed, [], self.root)
@@ -149,7 +149,7 @@ class FigureReviewTests(WorkDirectory):
                     previous.update(font_fallback=True, validation_status='pass')
                     previous['review']['status'] = 'pass'
                 else:
-                    previous['png_path'] = 'absent.png'
+                    previous['svg_path'] = 'absent.svg'
                 write(old, history)
                 fresh = figures.generate(current, self.root, self.root / change, mode='redraw', reuse_from=old)
                 self.assertEqual(fresh['reused_figures'], ['f2'])

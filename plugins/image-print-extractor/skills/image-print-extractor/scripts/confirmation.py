@@ -10,7 +10,17 @@ import re
 import sys
 import unicodedata
 
-ITEMS = ('word', 'image', 'generate')
+ITEMS = ('word', 'image', 'generate', 'image_format')
+IMAGE_FORMATS = ('svg', 'png', 'both')
+FORMAT_LETTERS = {'a': 'svg', 'b': 'png', 'c': 'both'}
+FORMAT_SVG_RE = re.compile(r'(?:svg|矢量(?:图)?|vector)', re.IGNORECASE)
+FORMAT_PNG_RE = re.compile(r'(?:png|位图|光栅(?:图)?|栅格(?:图)?|像素图|bitmap|raster)', re.IGNORECASE)
+FORMAT_BOTH_RE = re.compile(r'(?:双格式|两种格式|两个格式|两种都要|两个都要|svg\s*\+\s*png|png\s*\+\s*svg)', re.IGNORECASE)
+NEGATED_FORMAT_RE = re.compile(
+    r'(?:不要|不用|不需要|无需|别用|别|不导出|不用导出|不输出|不用输出|不用给|别给)\s*'
+    r'(?:svg|矢量(?:图)?|vector|png|位图|光栅(?:图)?|栅格(?:图)?|像素图|bitmap|raster)',
+    re.IGNORECASE,
+)
 SEPARATORS = re.compile(r'[，,、；;。！!？?\s~～…]+')
 REPLY_SEPARATORS = re.compile(r'[，,、；;。！!？?\s.~～…]+')
 NUMBERED = re.compile(r'([1-9])\s*[-.:：、．)）]?\s*([a-z])')
@@ -177,14 +187,34 @@ def _generate_single(fragments, whole):
     return None
 
 
+def image_format_value(text, *, allow_bare_both=False):
+    """Detect explicit output image format preference ('svg', 'png', 'both') or None."""
+    if not isinstance(text, str):
+        return None
+    normalized = normalize(text)
+    cleaned = NEGATED_FORMAT_RE.sub(' ', normalized)
+    has_svg = bool(FORMAT_SVG_RE.search(cleaned))
+    has_png = bool(FORMAT_PNG_RE.search(cleaned))
+    if (has_svg and has_png) or FORMAT_BOTH_RE.search(cleaned):
+        return 'both'
+    if allow_bare_both and re.search(r'\bboth\b', cleaned):
+        return 'both'
+    if has_png:
+        return 'png'
+    if has_svg:
+        return 'svg'
+    return None
+
+
 def parse(response, ask):
-    """Return {'word', 'image_mode', 'image_fallback', 'generate', 'ambiguous'} for the asked items."""
+    """Return {'word', 'image_mode', 'image_fallback', 'generate', 'image_format', 'ambiguous'}."""
     if not isinstance(response, str):
         raise ValueError('回答必须是文字')
     asked = [item for item in ITEMS if item in set(ask)]
     if not asked or set(ask) - set(ITEMS):
-        raise ValueError('ask 只能包含 word、image、generate')
+        raise ValueError('ask 只能包含 word、image、generate、image_format')
     text = normalize(response)
+    detected_format = image_format_value(text, allow_bare_both=(asked == ['image_format']))
     found = {item: set() for item in asked}
 
     def record(item, value):
@@ -193,7 +223,12 @@ def parse(response, ask):
         found[item].add(value)
 
     def letter(item, value):
-        table = {'word': WORD_LETTERS, 'image': IMAGE_LETTERS, 'generate': GENERATE_LETTERS}[item]
+        table = {
+            'word': WORD_LETTERS,
+            'image': IMAGE_LETTERS,
+            'generate': GENERATE_LETTERS,
+            'image_format': FORMAT_LETTERS,
+        }[item]
         found[item].add(table.get(value, 'invalid'))
 
     numbered = NUMBERED.findall(text)
@@ -257,11 +292,15 @@ def parse(response, ask):
             record('word', word)
         if image is not None:
             record('image', image)
+    if 'image_format' in asked and detected_format is not None:
+        found['image_format'].add(detected_format)
     if 'image' in found and found['image'] == {'redraw', 'redraw:original'}:
         found['image'] = {'redraw:original'}  # e.g. "重绘，失败时保留原图"
     result = {'word': None, 'image_mode': None, 'image_fallback': None, 'ambiguous': []}
     if 'generate' in asked:
         result['generate'] = None  # Present only when asked, so 0.8.1 callers see the same keys.
+    if 'image_format' in asked or detected_format is not None:
+        result['image_format'] = detected_format
     for item in asked:
         values = found[item]
         if len(values) == 1 and 'invalid' not in values:
@@ -270,6 +309,8 @@ def parse(response, ask):
                 result['word'] = value
             elif item == 'generate':
                 result['generate'] = value
+            elif item == 'image_format':
+                result['image_format'] = value
             else:
                 result['image_mode'] = 'redraw' if value.startswith('redraw') else value
                 if result['image_mode'] == 'redraw':

@@ -21,7 +21,7 @@
 ]}
 ```
 
-每个可见单元格都需列出，包括空格；被合并覆盖的位置不再列出。索引从零开始；`rowspan`、`colspan` 默认为 1。图路径相对 JSON 所在文件夹，仅允许该文件夹内的 PNG。
+每个可见单元格都需列出，包括空格；被合并覆盖的位置不再列出。索引从零开始；`rowspan`、`colspan` 默认为 1。图路径相对 JSON 所在文件夹，仅允许该文件夹内的本地 PNG（或已审核重绘的纯矢量 SVG）。
 
 ```text
 python <skill-dir>/scripts/export_page.py page.json --output-dir result
@@ -31,7 +31,7 @@ python <skill-dir>/scripts/export_page.py page.json --output-dir result
 
 ## 图形
 
-先记录插图、几何图、示意图、坐标图、流程图的区域和正文关联，按开始前确定的 `image_mode`（见 SKILL.md 和 [图片识别与黑白重绘](figure-redraw.md)）处理有效图；仅在预扫描未发现而正式处理才发现有效图时补问一次。默认不直接交付原图；ignore 不输出图片，preserve 仅用于明确保留原图，redraw 生成白底黑色规范图并校验。图内结构性标签不重复转录；图外图题和图注在其原位置保留。图片任务通过 figure_workflow.py 完成后再导出；结构化图的 SVG 配套保存，原导出接口仍以 PNG 插入 HTML／Word。
+先记录插图、几何图、示意图、坐标图、流程图的区域和正文关联，按开始前确定的 `image_mode`（见 SKILL.md 和 [图片识别与黑白重绘](figure-redraw.md)）处理有效图；仅在预扫描未发现而正式处理才发现有效图时补问一次。默认不直接交付原图；ignore 不输出图片，preserve 仅用于明确保留原图，redraw 默认生成自包含纯矢量 SVG（`--image-format svg`，仅显式要求位图或双格式时输出高清 3x 超采样 PNG）并校验。图内结构性标签不重复转录；图外图题和图注在其原位置保留。图片任务通过 figure_workflow.py 完成后再导出；HTML／Word 按产物实际格式嵌入 `.svg`（或显式 `.png`）。
 
 以下裁剪及原图清理规则仅用于私有理解依据或用户明确选择的 preserve，不等同重绘：从源图精确提取 PNG，保留原图背景，不默认透明化，提取后查看实际文件。
 

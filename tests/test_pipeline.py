@@ -113,12 +113,18 @@ class PipelineTests(unittest.TestCase):
         template = read(self.root / state['files']['review_template'])
         entry = ledger['records'][0]['attempts'][0]
         row = template['reviews'][0]
-        for key in ('source_sha256', 'png_sha256', 'svg_sha256'):
+        for key in ('source_sha256', 'svg_sha256', 'review_preview_sha256'):
             self.assertEqual(row[key], entry[key])
+        self.assertNotIn('png_sha256', entry)
         self.assertIsNone(row['status'])
         self.assertEqual(set(row['checks']), set(CHECKS))
         self.assertTrue(all(value is None for value in row['checks'].values()))
-        self.assertEqual(row['view_files'], {'source': 'source.png', 'png': entry['png_path'], 'svg': entry['svg_path']})
+        self.assertEqual(row['view_files'], {
+            'source': 'source.png',
+            'png': entry['review_preview_path'],
+            'svg': entry['svg_path'],
+            'review_preview': entry['review_preview_path'],
+        })
         self.assertEqual(state['view_files'], [row['view_files']])
         self.assertFalse((self.root / 'out').exists())
         self.assertTrue((self.root / 'r1.text-reviewed.json').exists())

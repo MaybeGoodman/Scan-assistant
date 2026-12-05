@@ -55,12 +55,34 @@ def image_source(base, relative):
     return source
 
 
+def svg_source(base, relative):
+    from figure_drawing import safe_svg
+    source = local_path(base, relative, error_message='Image path must stay inside input directory')
+    if source.suffix.lower() != '.svg':
+        raise ValueError('Only local SVG images are supported')
+    safe_svg(source)
+    return source
+
+
 def figure_assets(base, block):
-    image = image_source(base, block['path'])
     svg = None
+    image = None
     if 'redraw' in block:
         from figure_drawing import check_black_white, safe_svg, validate_redraw_metadata
         validate_redraw_metadata(block)
+        if 'fallback' in block:
+            raise ValueError('A block cannot be both a validated redraw and an original fallback')
+        path_is_svg = str(block.get('path', '')).lower().endswith('.svg')
+        if path_is_svg:
+            svg = svg_source(base, block['path'])
+            if sha256(svg) != block['redraw']['svg_sha256']:
+                raise ValueError('Invalid or changed reviewed SVG')
+            if block.get('svg_path'):
+                extra_svg = svg_source(base, block['svg_path'])
+                if sha256(extra_svg) != block['redraw']['svg_sha256']:
+                    raise ValueError('Invalid or changed reviewed SVG')
+            return None, svg
+        image = image_source(base, block['path'])
         if sha256(image) != block['redraw']['png_sha256']:
             raise ValueError('Redrawn PNG changed after visual validation')
         if not block['redraw'].get('contains_original_fallback'):
@@ -70,9 +92,9 @@ def figure_assets(base, block):
             if svg.suffix.lower() != '.svg' or sha256(svg) != block['redraw']['svg_sha256']:
                 raise ValueError('Invalid or changed reviewed SVG')
             safe_svg(svg)
-        if 'fallback' in block:
-            raise ValueError('A block cannot be both a validated redraw and an original fallback')
-    elif block.get('svg_path'):
+        return image, svg
+    image = image_source(base, block['path'])
+    if block.get('svg_path'):
         raise ValueError('SVG companion needs validated redraw provenance')
     if 'fallback' in block:
         if sha256(image) != block['fallback']['source_sha256']:
@@ -128,15 +150,21 @@ def export_result(source, output, *, output_mode='original', extra_review=(),
             markdown.append(f'[表格](result.html#table-{index})')
         elif kind == 'image':
             image, svg = figure_assets(source.parent, block)
-            target = f'figures/figure-{index:02d}.png'
-            copies.append((image, target))
             alt = escape(block.get('alt', ''))
-            fragments.append(f'<p><img src="{target}" alt="{alt}"></p>')
-            markdown.append(f'![]({target})')
-            if svg:
-                vector_target=f'figures/figure-{index:02d}.svg'
-                copies.append((svg,vector_target))
-                markdown[-1]=f'![]({vector_target})'
+            if image is not None:
+                target = f'figures/figure-{index:02d}.png'
+                copies.append((image, target))
+                fragments.append(f'<p><img src="{target}" alt="{alt}"></p>')
+                markdown.append(f'![]({target})')
+                if svg is not None:
+                    vector_target = f'figures/figure-{index:02d}.svg'
+                    copies.append((svg, vector_target))
+                    markdown[-1] = f'![]({vector_target})'
+            elif svg is not None:
+                vector_target = f'figures/figure-{index:02d}.svg'
+                copies.append((svg, vector_target))
+                fragments.append(f'<p><img src="{vector_target}" alt="{alt}"></p>')
+                markdown.append(f'![]({vector_target})')
         else:
             raise ValueError(f'Unknown block type: {kind}')
     items = review_items(projected, mode=output_mode, extra=[*extra_review, *merge_extra])

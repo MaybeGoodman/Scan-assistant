@@ -28,7 +28,7 @@ import sys
 
 ORIENTATIONS = {'h': (0, False), 'h-flip': (0, True), 'v': (90, False), 'v-flip': (90, True)}
 EXTENDED = {'component', 'wire', 'junction', 'data_curve'}
-ROUTES = {'direct', 'hv', 'vh', 'manual'}
+ROUTES = {'direct', 'hv', 'vh', 'manual', 'curve'}
 WIRE_KEYS = {'id', 'kind', 'from', 'to', 'route', 'via', 'connection', 'stroke_width', 'dash', 'arrow'}
 COMPONENT_KEYS = {'id', 'kind', 'type', 'object_id', 'at', 'orientation', 'size', 'params'}
 DATA_CURVE_KEYS = {'id', 'kind', 'axes', 'object_id', 'points', 'stroke_width', 'dash', 'arrow', 'markers'}
@@ -39,7 +39,7 @@ PHYSICAL_ELECTRICAL_TYPES = {
     'phys_lamp_holder', 'phys_battery', 'phys_resistor', 'binding_post',
 }
 JUNCTION_KEYS = {'id', 'kind', 'at', 'object_id', 'radius'}
-COMPONENT_TEMPLATE_VERSION = '1.3.0'
+COMPONENT_TEMPLATE_VERSION = '1.4.0'
 
 
 def num(value, what):
@@ -225,40 +225,76 @@ def c_meter_dial(p, q):
     radius, a0, a1 = 60, 210, 330
     p.add('scale', 'arc', center=[0, 0], rx=radius, ry=radius, start=a0, end=a1, stroke_width=1.5)
     divisions = major * minor
+    mid_ticks = q.get('mid_ticks', True)
     for i in range(divisions + 1):
         angle = a0 + (a1 - a0) * i / divisions
-        length = 9 if i % minor == 0 else 5
-        p.line(f'tick{i}', polar(radius, angle), polar(radius + length, angle), width=1.5 if i % minor == 0 else 1)
+        is_major = (i % minor == 0)
+        is_mid = (bool(mid_ticks) and minor >= 2 and minor % 2 == 0 and i % minor == minor // 2)
+        length = 9.5 if is_major else (6.8 if is_mid else 4.2)
+        width = 1.5 if is_major else (1.2 if is_mid else 0.9)
+        p.line(f'tick{i}', polar(radius, angle), polar(radius + length, angle), width=width)
 
     def fmt(value):
         return str(int(value)) if float(value).is_integer() else f'{value:g}'
+
+    placement = q.get('range_placement', 'outer_first')
+    if placement not in {'outer_first', 'inner_first'}:
+        raise ValueError('meter_dial.range_placement 只能为 outer_first 或 inner_first')
     for index, (low, high) in enumerate(ranges):
-        r = radius + 20 if index == 0 else radius - 13
+        if len(ranges) == 1:
+            r = radius + 20
+        elif placement == 'outer_first':
+            r = radius + 21 if index == 0 else radius - 14
+        else:
+            r = radius - 14 if index == 0 else radius + 21
         for k in range(major + 1):
             angle = a0 + (a1 - a0) * k / major
-            p.text(f'value{index}_{k}', polar(r, angle), fmt(low + (high - low) * k / major), 11)
-    if 'needle' in q:
+            p.text(f'value{index}_{k}', polar(r, angle), fmt(low + (high - low) * k / major), 11, style='upright')
+
+    if 'needle' in q or 'needle_index' in q:
         which = q.get('needle_range', 0)
         if type(which) is not int or not 0 <= which < len(ranges):
             raise ValueError('meter_dial.needle_range 超出 ranges')
         low, high = ranges[which]
-        value = num(q['needle'], 'meter_dial.needle')
+        if 'needle_index' in q:
+            idx_val = num(q['needle_index'], 'meter_dial.needle_index')
+            if not 0 <= idx_val <= divisions:
+                raise ValueError('meter_dial.needle_index 超出总分度')
+            value = low + (high - low) * idx_val / divisions
+            if 'needle' in q and abs(num(q['needle'], 'meter_dial.needle') - value) > 1e-6:
+                raise ValueError('meter_dial.needle 与 needle_index 不一致')
+        else:
+            value = num(q['needle'], 'meter_dial.needle')
         if not low <= value <= high:
             raise ValueError('meter_dial.needle 超出所选量程')
         angle = a0 + (a1 - a0) * (value - low) / (high - low)
         p.line('needle', polar(radius * .12, angle), polar(radius - 2, angle), width=1.6)
+        p.circle('pivot', (0, 0), 2.2, fill='black', width=0.8)
+        p.meta['reading'] = {
+            'kind': 'meter_dial', 'min': low, 'max': high, 'value': value, 'a0': a0, 'a1': a1,
+            'min_division': (high - low) / divisions, 'ranges': ranges, 'needle_range': which,
+            'wired_terminals': q.get('wired_terminals'),
+        }
+
     unit = q.get('unit')
     if unit is not None:
-        p.text('unit', (0, 2), unit, 14)
+        p.text('unit', (0, -16), unit, 13, style='upright')
     names = q.get('terminals', [])
     if (not isinstance(names, list) or len(names) > 4 or len(set(names)) != len(names)
             or any(not isinstance(n, str) or not n for n in names)):
         raise ValueError('meter_dial.terminals 应为最多 4 个互不相同的名称，如 ["-", "0.6", "3"]')
+    wired = q.get('wired_terminals', [])
+    if not isinstance(wired, list) or any(w not in names for w in wired):
+        raise ValueError('meter_dial.wired_terminals 必须全部属于 meter_dial.terminals')
     for k, name in enumerate(names):
         x = 0 if len(names) == 1 else -40 + 80 * k / (len(names) - 1)
-        p.circle(f'post{k}', (x, 20), 3)
-        p.text(f'post{k}_name', (x, 33), name, 11)
+        _post(p, f'post{k}', (x, 20))
+        p.text(f'post{k}_name', (x, 34), name, 11, style='upright')
         p.terminals[name] = (x, 23)
+        if name in wired:
+            dx = -10 if x < 0 else (10 if x > 0 else 12)
+            p.add(f'lead_{k}', 'curve', points=[[x, 23], [x + dx * 0.5, 30], [x + dx, 39], [x + dx * 1.2, 47]],
+                  stroke_width=1.4)
 
 
 def liquid_level(q, what):
@@ -271,12 +307,37 @@ def liquid_level(q, what):
 
 
 def c_beaker(p, q):
-    p.line('wall', (-34, -40), (-30, -36), (-30, 36), (30, 36), (30, -36), (34, -40))
+    if q.get('spout'):
+        p.line('wall', (-36, -40), (-30, -35), (-30, 36), (30, 36), (30, -36), (33, -40))
+    else:
+        p.line('wall', (-34, -40), (-30, -36), (-30, 36), (30, 36), (30, -36), (34, -40))
     level = liquid_level(q, 'beaker.liquid')
     if level is not None:
         y = 36 - 72 * level
-        p.line('liquid', (-30, y), (30, y))
-    p.terminals.update(top=(0, -36), bottom=(0, 36))
+        p.line('liquid', (-30, y), (30, y), width=1.2)
+        if q.get('water_ticks'):
+            # Textbook dashed water-texture ticks below the liquid surface
+            rows = max(2, int((32 - y) // 9))
+            for r_idx in range(rows):
+                ty = y + 6 + r_idx * ((30 - y) / max(1, rows))
+                if ty >= 33:
+                    break
+                offset = 4 if r_idx % 2 else 0
+                p.line(f'wtick{r_idx}', (-26 + offset, round(ty, 2)), (26 - offset, round(ty, 2)),
+                       width=0.7, dash=[4, 4])
+    top_y = -36
+    lid = q.get('lid')
+    if lid:
+        p.add('lid', 'rect', at=[-33, -42], width=66, height=4, fill='white', stroke_width=1.4)
+        if isinstance(lid, dict) and lid.get('vent_x') is not None:
+            vx = num(lid['vent_x'], 'beaker.lid.vent_x')
+            p.circle('lid_vent', (vx, -40), 1.8, fill='white', width=1.0)
+        if isinstance(lid, dict) and lid.get('steam'):
+            for idx_s, sx in enumerate((-16, 14)):
+                p.add(f'steam{idx_s}', 'curve',
+                      points=[[sx, -44], [sx - 3, -50], [sx + 3, -54], [sx, -60]], stroke_width=0.9)
+        top_y = -42
+    p.terminals.update(top=(0, top_y), bottom=(0, 36))
 
 
 def c_test_tube(p, q):
@@ -335,13 +396,14 @@ def c_alcohol_lamp(p, q):
             p.add('inner_flame_right', 'curve', points=[[0, -21], [5, -26], [3, -33], [0, -37]], stroke_width=1.0)
         top = -46
     bottom = 35 if q.get('base') else 30
-    p.terminals.update(top=(0, top), bottom=(0, bottom))
+    p.terminals.update(top=(0, top), bottom=(0, bottom), fuel=(20, 16))
 
 
 def c_iron_stand(p, q):
-    p.add('base', 'rect', at=[-45, 52], width=90, height=10, stroke_width=1.5)
+    base_w = num(q.get('base_width', 90), 'iron_stand.base_width')
+    p.add('base', 'rect', at=[-45, 52], width=base_w, height=10, stroke_width=1.5)
     p.line('rod', (-25, 52), (-25, -70), width=2)
-    for key, name in (('clamp_y', 'clamp'), ('clamp2_y', 'clamp2'), ('ring_y', 'ring')):
+    for key, name in (('clamp_y', 'clamp'), ('clamp2_y', 'clamp2'), ('ring_y', 'ring'), ('shelf_y', 'shelf')):
         if key not in q:
             continue
         y = num(q[key], f'iron_stand.{key}')
@@ -352,10 +414,25 @@ def c_iron_stand(p, q):
             p.line(f'{name}_arm', (-25, y), (arm_x, y))
             p.add(f'{name}_jaw', 'rect', at=[arm_x, y - 5], width=8, height=10, stroke_width=1.5)
             p.terminals[name] = (arm_x + 4, y)
-        else:
-            p.line('ring_arm', (-25, y), (0, y))
-            p.add('ring', 'ellipse', center=[20, y], rx=20, ry=4, stroke_width=1.5)
+        elif name == 'ring':
+            rx = num(q.get('ring_rx', 20), 'iron_stand.ring_rx')
+            p.line('ring_arm', (-25, y), (20 - rx, y))
+            p.add('ring', 'ellipse', center=[20, y], rx=rx, ry=4, stroke_width=1.5)
             p.terminals['ring'] = (20, y)
+        else:
+            # Clean side-view support bracket + asbestos shelf (no intersecting ellipse ring)
+            p.circle('shelf_boss', (-25, y), 2.5, fill='black', width=1.0)
+            p.line('shelf_arm', (-25, y), (56, y), width=1.6)
+            p.add('shelf_plate', 'rect', at=[-14, y - 4], width=68, height=4, fill='white', stroke_width=1.3)
+            p.terminals['shelf'] = (20, y - 4)
+    if q.get('hanger'):
+        hcfg = q['hanger'] if isinstance(q['hanger'], dict) else {}
+        hy = num(hcfg.get('y', -66), 'iron_stand.hanger.y')
+        hx = num(hcfg.get('x', 20), 'iron_stand.hanger.x')
+        p.circle('hanger_boss', (-25, hy), 2.4, fill='black', width=1.0)
+        p.line('hanger_arm', (-25, hy), (hx + 12, hy), width=1.6)
+        p.line('hanger_hook', (hx, hy), (hx, hy + 6), width=1.2)
+        p.terminals['hanger'] = (hx, hy + 6)
     p.terminals.update(base=(0, 62), top=(-25, -70))
 
 
@@ -490,25 +567,30 @@ def c_phys_meter(p, q):
     if type(major) is not int or type(minor) is not int or not 1 <= major <= 15 or not 1 <= minor <= 10:
         raise ValueError('phys_meter.major_ticks 应为 1–15，minor_ticks 应为 1–10 的整数')
     divs = major * minor
+    mid_ticks = q.get('mid_ticks', True)
     for i in range(divs + 1):
         ang = a0 + (a1 - a0) * i / divs
-        tick_len = 5.0 if i % minor == 0 else 2.8
+        is_major = (i % minor == 0)
+        is_mid = (bool(mid_ticks) and minor >= 2 and minor % 2 == 0 and i % minor == minor // 2)
+        tick_len = 5.0 if is_major else (3.8 if is_mid else 2.5)
         p0 = polar(r, ang)
         p1 = polar(r + tick_len, ang)
-        p.line(f'tick{i}', (cx + p0[0], cy + p0[1]), (cx + p1[0], cy + p1[1]), width=1.0 if i % minor == 0 else 0.7)
+        p.line(f'tick{i}', (cx + p0[0], cy + p0[1]), (cx + p1[0], cy + p1[1]),
+               width=1.0 if is_major else (0.85 if is_mid else 0.65))
     ranges = q.get('ranges', [])
     if ranges:
         if (not isinstance(ranges, list) or not 1 <= len(ranges) <= 2
                 or any(not isinstance(rg, list) or len(rg) != 2 or num(rg[1], 'range') <= num(rg[0], 'range') for rg in ranges)):
             raise ValueError('phys_meter.ranges 应为 1–2 组 [最小, 最大]')
-        for idx, (lo, hi) in enumerate(ranges):
-            rr = r + 9.5 if idx == 0 else r - 7.5
-            for k in range(major + 1):
-                ang = a0 + (a1 - a0) * k / major
-                pt_lbl = polar(rr, ang)
-                val = lo + (hi - lo) * k / major
-                txt = str(int(val)) if float(val).is_integer() else f'{val:g}'
-                p.text(f'val{idx}_{k}', (cx + pt_lbl[0], cy + pt_lbl[1]), txt, 8, 'middle', style='upright')
+        if q.get('show_scale_numbers', False):
+            for idx, (lo, hi) in enumerate(ranges):
+                rr = r + 9.5 if idx == 0 else r - 7.5
+                for k in range(major + 1):
+                    ang = a0 + (a1 - a0) * k / major
+                    pt_lbl = polar(rr, ang)
+                    val = lo + (hi - lo) * k / major
+                    txt = str(int(val)) if float(val).is_integer() else f'{val:g}'
+                    p.text(f'val{idx}_{k}', (cx + pt_lbl[0], cy + pt_lbl[1]), txt, 8, 'middle', style='upright')
     # Needle
     if 'needle' in q:
         which = q.get('needle_range', 0)
@@ -522,14 +604,17 @@ def c_phys_meter(p, q):
         if not lo <= val <= hi:
             raise ValueError('phys_meter.needle 超出所选量程')
         ang = a0 + (a1 - a0) * (val - lo) / (hi - lo)
-        p.meta['reading'] = {'kind': 'phys_meter', 'min': lo, 'max': hi, 'value': val, 'a0': a0, 'a1': a1}
+        p.meta['reading'] = {
+            'kind': 'phys_meter', 'min': lo, 'max': hi, 'value': val, 'a0': a0, 'a1': a1,
+            'min_division': (hi - lo) / divs, 'ranges': ranges, 'needle_range': which,
+        }
     else:
         ang = a0 + (a1 - a0) * 0.22
     tip = polar(r - 1.5, ang)
     p.line('needle', (cx, cy), (cx + tip[0], cy + tip[1]), width=1.2)
     p.circle('pivot', (cx, cy), 2.0, fill='black', width=0.8)
-    # Meter letter
-    p.text('letter', (4, -6), kind, 13, 'middle', style='upright')
+    # Meter letter centered cleanly in window
+    p.text('letter', (0, -7), kind, 13, 'middle', style='upright')
     # Binding posts
     names = q.get('terminals', ['-', 'pos1', 'pos2'])
     if (not isinstance(names, list) or not 2 <= len(names) <= 4 or len(set(names)) != len(names)
@@ -549,7 +634,7 @@ def c_phys_knife_switch(p, q):
     if state not in {'open', 'closed'} or side not in {'up', 'down'}:
         raise ValueError('phys_knife_switch.state 只能为 open/closed，blade_side 只能为 up/down')
     # Insulating base plinth below the contact line (open top visually separates the two posts)
-    p.line('base_outline', (-34, 6), (-34, 18), (34, 18), (34, 6), width=1.5)
+    p.add('base_box', 'rect', at=[-34, 8], width=68, height=10, fill='white', stroke_width=1.4)
     p.line('base_foot', (-38, 18), (38, 18), width=1.5)
     # Left pivot post (a) and right static contact clip (b)
     _post(p, 'post_a', (-22, 0))
@@ -560,11 +645,12 @@ def c_phys_knife_switch(p, q):
         p.line('blade', (-18, 0), (22, 0), width=2.2)
         p.circle('handle', (28, 0), 3.2, fill='black', width=1.0)
     else:
-        ang = math.radians(-38 if side == 'up' else 38)
+        ang = math.radians(-40 if side == 'up' else 40)
         bx, by = -18 + 38 * math.cos(ang), 38 * math.sin(ang)
         hx, hy = -18 + 43 * math.cos(ang), 43 * math.sin(ang)
         p.line('blade', (-18, 0), (round(bx, 4), round(by, 4)), width=2.2)
         p.circle('handle', (round(hx, 4), round(hy, 4)), 3.2, fill='black', width=1.0)
+        p.meta['gap_box'] = [-12.0, -10.0, 17.0, 6.0]
     p.terminals.update(a=(-22, 0), b=(22, 0))
 
 
@@ -646,25 +732,92 @@ def c_phys_lamp_holder(p, q):
     p.line('thread2', (-9, 6), (9, 6), width=0.8)
     p.circle('bulb', (0, -17), 14, fill='white', width=1.4)
     p.line('filament', (-4, -3), (-4, -15), (-2, -19), (0, -16), (2, -19), (4, -15), (4, -3), width=1.0)
-    _post(p, 'post_a', (-19, 14))
-    _post(p, 'post_b', (19, 14))
+    post_labels = q.get('post_labels') or {}
+    _post(p, 'post_a', (-19, 14), post_labels.get('a'), label_dy=15)
+    _post(p, 'post_b', (19, 14), post_labels.get('b'), label_dy=15)
     if q.get('label'):
-        p.text('lbl', (0, 29), q['label'], 11, 'middle')
+        p.text('lbl', (0, 31), q['label'], 11, 'middle')
+    p.meta['keepout_circles'] = [[0.0, -17.0, 12.5]]
     p.terminals.update(a=(-19, 14), b=(19, 14))
 
 
 def c_phys_battery(p, q):
-    """Physical cylindrical dry cell(s) / battery box with traceable series polarity and pos/neg posts."""
+    """Physical dry cell(s) / battery box / accumulator with traceable series polarity and pos/neg posts."""
     cells = q.get('cells', 2)
     if type(cells) is not int or not 1 <= cells <= 4:
         raise ValueError('phys_battery.cells 应为 1–4 的整数')
     positive = q.get('positive', 'a')
     if positive not in {'a', 'b'}:
         raise ValueError('phys_battery.positive 只能为 a 或 b')
+    arrangement = q.get('arrangement', 'horizontal')
+    if arrangement not in {'horizontal', 'vertical_parallel'}:
+        raise ValueError('phys_battery.arrangement 只能为 horizontal 或 vertical_parallel')
+    style = q.get('style', 'box')
+    if style not in {'box', 'cells', 'accumulator'}:
+        raise ValueError('phys_battery.style 只能为 box、cells 或 accumulator')
+
+    if arrangement == 'vertical_parallel':
+        cw, ch, gap = 20.0, 36.0, 12.0
+        total_w = cells * cw + (cells - 1) * gap
+        left = -total_w / 2
+        for k in range(cells):
+            x0 = left + k * (cw + gap)
+            xc = x0 + cw / 2
+            p.add(f'cell{k}', 'rect', at=[round(x0, 4), -ch / 2], width=cw, height=ch, fill='white', stroke_width=1.4)
+            p.add(f'top{k}', 'ellipse', center=[round(xc, 4), -ch / 2], rx=cw / 2, ry=3.5, fill='white', stroke_width=1.2)
+            # First cell top is positive cap; alternate series link bottom(k) -> top(k+1)
+            is_top_pos = (k % 2 == 0) if positive == 'a' else (k % 2 == 1)
+            if is_top_pos:
+                p.add(f'cap{k}', 'rect', at=[round(xc - 3.5, 4), round(-ch / 2 - 4, 4)],
+                      width=7, height=4, fill='black', stroke_width=0.8)
+                p.text(f'plus{k}', (round(xc, 4), -6), '+', 10, 'middle', style='upright')
+            else:
+                p.text(f'minus{k}', (round(xc, 4), -6), '-', 10, 'middle', style='upright')
+            if k < cells - 1:
+                next_xc = x0 + cw + gap + cw / 2
+                if is_top_pos:
+                    p.add(f'link{k}', 'curve',
+                          points=[[round(xc, 4), ch / 2], [round(xc + 4, 4), ch / 2 + 12],
+                                  [round(next_xc - 4, 4), ch / 2 + 12], [round(next_xc, 4), ch / 2]],
+                          stroke_width=1.3)
+                else:
+                    p.add(f'link{k}', 'curve',
+                          points=[[round(xc, 4), -ch / 2 - 4], [round(xc + 4, 4), -ch / 2 - 14],
+                                  [round(next_xc - 4, 4), -ch / 2 - 14], [round(next_xc, 4), -ch / 2 - 4]],
+                          stroke_width=1.3)
+        pa = (round(left + cw / 2, 4), round(-ch / 2 - 4, 4) if positive == 'a' else round(ch / 2, 4))
+        last_xc = left + (cells - 1) * (cw + gap) + cw / 2
+        last_top_pos = ((cells - 1) % 2 == 0) if positive == 'a' else ((cells - 1) % 2 == 1)
+        pb = (round(last_xc, 4), round(-ch / 2 - 4, 4) if last_top_pos else round(ch / 2, 4))
+        p.terminals.update(a=pa, b=pb, pos=pa if positive == 'a' else pb, neg=pb if positive == 'a' else pa)
+        return
+
+    if style == 'accumulator':
+        cw, ch, gap = 20.0, 42.0, 4.0
+        total_w = cells * cw + (cells - 1) * gap
+        left = -total_w / 2
+        p.add('pack', 'rect', at=[round(left - 6, 4), round(-ch / 2, 4)], width=round(total_w + 12, 4),
+              height=ch + 8, fill='white', stroke_width=1.5)
+        for k in range(cells):
+            x0 = left + k * (cw + gap)
+            p.add(f'cell{k}', 'rect', at=[round(x0, 4), round(-ch / 2 + 4, 4)], width=cw, height=ch - 2,
+                  fill='white', stroke_width=1.0)
+            if k < cells - 1:
+                p.line(f'strap{k}', (round(x0 + cw * 0.7, 4), round(-ch / 2 - 2, 4)),
+                       (round(x0 + cw + gap + cw * 0.3, 4), round(-ch / 2 - 2, 4)), width=2.2)
+        pa = (round(left + 6, 4), round(-ch / 2 - 4, 4))
+        pb = (round(left + total_w - 6, 4), round(-ch / 2 - 4, 4))
+        _post(p, 'post_a', pa)
+        _post(p, 'post_b', pb)
+        p.text('lbl_a', (pa[0] - 11, pa[1] - 4), '+' if positive == 'a' else '-', 11, 'middle', style='upright')
+        p.text('lbl_b', (pb[0] + 11, pb[1] - 4), '-' if positive == 'a' else '+', 11, 'middle', style='upright')
+        p.terminals.update(a=pa, b=pb, pos=pa if positive == 'a' else pb, neg=pb if positive == 'a' else pa)
+        return
+
     cell_w, cell_h, gap = 36.0, 18.0, 6.0
     total_w = cells * cell_w + (cells - 1) * gap
     left = -total_w / 2
-    if q.get('style', 'box') == 'box':
+    if style == 'box':
         p.add('box', 'rect', at=[round(left - 8, 4), -16], width=round(total_w + 16, 4), height=32, stroke_width=1.5)
     for k in range(cells):
         x0 = left + k * (cell_w + gap)
@@ -816,25 +969,27 @@ COMPONENTS = {
     'switch': (c_switch, {'state', 'blade_side'}, ANY), 'switch_spdt': (c_switch_spdt, {'to'}, ANY),
     'ammeter': (c_ammeter, {'subscript'}, ANY), 'voltmeter': (c_voltmeter, {'subscript'}, ANY),
     'motor': (c_motor, set(), ANY),
-    'meter_dial': (c_meter_dial, {'ranges', 'major_ticks', 'minor_ticks', 'needle', 'needle_range', 'unit',
-                                  'terminals'}, FIXED),
-    'beaker': (c_beaker, {'liquid'}, UPRIGHT), 'test_tube': (c_test_tube, {'liquid', 'angle'}, UPRIGHT),
+    'meter_dial': (c_meter_dial, {'ranges', 'major_ticks', 'minor_ticks', 'mid_ticks', 'needle', 'needle_index',
+                                  'needle_range', 'unit', 'terminals', 'wired_terminals', 'range_placement'}, FIXED),
+    'beaker': (c_beaker, {'liquid', 'spout', 'water_ticks', 'lid'}, UPRIGHT),
+    'test_tube': (c_test_tube, {'liquid', 'angle'}, UPRIGHT),
     'flask': (c_flask, {'liquid', 'stopper'}, UPRIGHT),
     'alcohol_lamp': (c_alcohol_lamp, {'lit', 'liquid', 'inner_flame', 'base'}, UPRIGHT),
-    'iron_stand': (c_iron_stand, {'clamp_y', 'clamp2_y', 'ring_y'}, UPRIGHT),
+    'iron_stand': (c_iron_stand, {'clamp_y', 'clamp2_y', 'ring_y', 'ring_rx', 'shelf_y', 'hanger', 'base_width'}, UPRIGHT),
     'thermometer': (c_thermometer, {'min', 'max', 'major', 'value', 'labels'}, UPRIGHT),
     'clinical_thermometer': (c_clinical_thermometer, {'min', 'max', 'major', 'minor', 'value', 'labels', 'unit'}, FIXED),
     'asbestos_net': (c_asbestos_net, set(), UPRIGHT),
     'axes': (c_axes, {'length', 'x_label', 'y_label', 'x_label_pos', 'y_label_pos', 'origin_label',
                       'x_ticks', 'y_ticks', 'x_range', 'y_range', 'x_major', 'y_major', 'x_minor', 'y_minor',
                       'plot_width', 'plot_height', 'grid'}, FIXED),
-    # Physical electrical apparatus (V1.1 Section 4.2)
-    'phys_meter': (c_phys_meter, {'kind', 'ranges', 'major_ticks', 'minor_ticks', 'needle', 'needle_range', 'terminals'}, FIXED),
+    # Physical electrical apparatus (V1.1 Section 4.2 / 1.4.0)
+    'phys_meter': (c_phys_meter, {'kind', 'ranges', 'major_ticks', 'minor_ticks', 'mid_ticks', 'show_scale_numbers',
+                                  'needle', 'needle_range', 'terminals'}, FIXED),
     'phys_knife_switch': (c_phys_knife_switch, {'state', 'blade_side'}, UPRIGHT),
     'phys_rheostat': (c_phys_rheostat, {'slider', 'terminals'}, UPRIGHT),
     'phys_rotary_rheostat': (c_phys_rotary_rheostat, {'angle', 'show_knob'}, FIXED),
-    'phys_lamp_holder': (c_phys_lamp_holder, {'label'}, UPRIGHT),
-    'phys_battery': (c_phys_battery, {'cells', 'positive', 'style'}, UPRIGHT),
+    'phys_lamp_holder': (c_phys_lamp_holder, {'label', 'post_labels'}, UPRIGHT),
+    'phys_battery': (c_phys_battery, {'cells', 'positive', 'style', 'arrangement'}, UPRIGHT),
     'phys_resistor': (c_phys_resistor, {'label'}, UPRIGHT),
     'binding_post': (c_binding_post, {'label'}, ANY),
 }
@@ -958,6 +1113,14 @@ def _expand_component_with_meta(element, understanding_kinds, understanding_para
             rd['p_low'] = place.point(rd['p_low'])
             rd['p_high'] = place.point(rd['p_high'])
         meta['reading'] = rd
+    if 'gap_box' in parts.meta:
+        gx0, gy0, gx1, gy1 = parts.meta['gap_box']
+        p0, p1 = place.point([gx0, gy0]), place.point([gx1, gy1])
+        meta['gap_box'] = [min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])]
+    if 'keepout_circles' in parts.meta:
+        meta['keepout_circles'] = [
+            [*place.point([cx, cy]), round(cr * size, 4)] for cx, cy, cr in parts.meta['keepout_circles']
+        ]
     return expanded, terminals, meta
 
 
@@ -966,8 +1129,51 @@ def expand_component(element, understanding_kinds, understanding_params):
     return expanded, terminals
 
 
+def _smooth_wire_curve_points(stops):
+    """Build C1 cubic Bezier control points [p0, c1, c2, p1, ...] for physical curved wires."""
+    pts = [list(map(float, p)) for p in stops]
+    if len(pts) == 2:
+        p0, p1 = pts[0], pts[1]
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        dist = math.hypot(dx, dy)
+        if dist < 1e-6:
+            raise ValueError('导线起点与终点重合')
+        # Gentle natural sag/bow perpendicular to chord so two-point physical wires look realistic
+        ux, uy = dx / dist, dy / dist
+        nx, ny = -uy, ux
+        # Keep sag modest and downward-biased on near-horizontal leads
+        if abs(dx) >= abs(dy):
+            bow = min(18.0, dist * 0.14) * (1.0 if nx * 0 + ny >= 0 else -1.0)
+        else:
+            bow = min(14.0, dist * 0.10)
+        c1 = [round(p0[0] + dx * 0.33 + nx * bow, 4), round(p0[1] + dy * 0.33 + ny * bow, 4)]
+        c2 = [round(p0[0] + dx * 0.67 + nx * bow, 4), round(p0[1] + dy * 0.67 + ny * bow, 4)]
+        return [p0, c1, c2, p1]
+    out = [pts[0]]
+    n = len(pts)
+    for i in range(n - 1):
+        p_prev = pts[i - 1] if i > 0 else pts[0]
+        p_curr = pts[i]
+        p_next = pts[i + 1]
+        p_after = pts[i + 2] if i + 2 < n else pts[-1]
+        c1 = [round(p_curr[0] + (p_next[0] - p_prev[0]) / 6.0, 4),
+              round(p_curr[1] + (p_next[1] - p_prev[1]) / 6.0, 4)]
+        c2 = [round(p_next[0] - (p_after[0] - p_curr[0]) / 6.0, 4),
+              round(p_next[1] - (p_after[1] - p_curr[1]) / 6.0, 4)]
+        out.extend([c1, c2, p_next])
+    return out
+
+
 def wire_points(start, end, route, via):
     stops = [start, *via, end]
+    if route == 'curve':
+        unique = [stops[0]]
+        for q in stops[1:]:
+            if math.dist(q, unique[-1]) > 1e-6:
+                unique.append(q)
+        if len(unique) < 2:
+            raise ValueError('导线起点与终点重合')
+        return _smooth_wire_curve_points(unique)
     points = [stops[0]]
     for q in stops[1:]:
         p = points[-1]
@@ -1006,22 +1212,39 @@ def _point_to_segment_dist(p, a, b):
     return math.hypot(p[0] - proj_x, p[1] - proj_y)
 
 
-def validate_terminal_connections(elements, anchors, understanding):
-    """Verify actual rendered wire geometry against declared terminal_connections (V1.1 Section 4.3 #1).
+def _segments_intersect(a1, a2, b1, b2):
+    """Return intersection point (x, y) if segments a1-a2 and b1-b2 cross strictly inside, else None."""
+    x1, y1 = a1
+    x2, y2 = a2
+    x3, y3 = b1
+    x4, y4 = b2
+    denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+    if abs(denom) < 1e-9:
+        return None
+    t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom
+    u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / denom
+    if 0.01 < t < 0.99 and 0.01 < u < 0.99:
+        return (x1 + t * (x2 - x1), y1 + t * (y2 - y1))
+    return None
+
+
+def validate_terminal_connections(elements, anchors, understanding, *, keepouts=None):
+    """Verify actual rendered wire geometry against declared terminal_connections (V1.1 4.3 #1 / 1.4.0 R03).
 
     Checks:
-    - Each wire's actual start/end coordinates must land within TOL of a known terminal/junction anchor
-      (catches floating/virtual contact '虚接' and wrong terminal '误接邻端').
+    - Each wire's actual start/end coordinates must land within TOL of a known terminal/junction anchor.
     - Intermediate segments must not accidentally pass through an unrelated terminal anchor.
-    - Multiset of geometrically verified anchor pairs must match understanding['terminal_connections']
-      (catches missing wires, wrong terminals, and extra short-circuit bridges '额外跨接').
-    - Co-termination at the same terminal/junction is allowed; crossing wires without a junction stay separate.
+    - Co-terminal wires sharing a post must separate cleanly rather than running collinearly on top of each other.
+    - Non-connected crossing wires must not carry a junction dot at the crossing.
+    - Wires must not cut across an open knife-switch gap or pierce a lamp-holder glass bulb.
+    - Multiset of geometrically verified anchor pairs must match understanding['terminal_connections'].
     """
     expected_raw = understanding.get('terminal_connections')
     if expected_raw is None:
         return
     if not isinstance(expected_raw, list):
         raise ValueError('understanding.terminal_connections 必须是端子对列表')
+    from figure_drawing import samples
     tol = 1.5
     pass_through_tol = 2.0
     expected_pairs = []
@@ -1049,14 +1272,20 @@ def validate_terminal_connections(elements, anchors, understanding):
         matches = [name for name, pos in anchors.items() if math.dist(coord, pos) <= tol]
         if not matches:
             return None
-        # Prefer names that appear in declared terminal_connections (handles aliases like pos/a)
         preferred_matches = [m for m in matches if m in declared_names]
         return preferred_matches[0] if preferred_matches else matches[0]
 
-    wire_elements = [e for e in elements if isinstance(e, dict) and 'connection' in e and e.get('kind') in {'line', 'polyline'}]
+    keepouts = keepouts or {}
+    gap_boxes = keepouts.get('gap_boxes', [])
+    keepout_circles = keepouts.get('circles', [])
+    junction_coords = keepouts.get('junctions', [])
+
+    wire_elements = [e for e in elements if isinstance(e, dict) and 'connection' in e
+                     and e.get('kind') in {'line', 'polyline', 'curve'}]
     actual_pairs = []
+    wire_records = []
     for wire in wire_elements:
-        pts = wire.get('points', [])
+        pts = samples(wire)
         if len(pts) < 2:
             continue
         start_pt, end_pt = pts[0], pts[-1]
@@ -1068,7 +1297,6 @@ def validate_terminal_connections(elements, anchors, understanding):
             raise ValueError(f'导线 {wire["id"]} 终点 {end_pt} 悬空/虚接，未到达任何已知端子锚点')
         if a == b:
             raise ValueError(f'导线 {wire["id"]} 起止两端落在同一端子 {a}')
-        # Check intermediate segments do not accidentally pass over an unrelated terminal
         endpoint_coords = (anchors[a], anchors[b])
         for seg_a, seg_b in zip(pts, pts[1:]):
             for name, pos in anchors.items():
@@ -1076,7 +1304,40 @@ def validate_terminal_connections(elements, anchors, understanding):
                     continue
                 if _point_to_segment_dist(pos, seg_a, seg_b) < pass_through_tol:
                     raise ValueError(f'导线 {wire["id"]} 路径误触无关端子 {name}，请改道避开')
+        # Keepout checks (skip points within 8 units of the wire's own terminal endpoints)
+        for p in pts:
+            if math.dist(p, endpoint_coords[0]) <= 8.0 or math.dist(p, endpoint_coords[1]) <= 8.0:
+                continue
+            for gx0, gy0, gx1, gy1 in gap_boxes:
+                if gx0 <= p[0] <= gx1 and gy0 <= p[1] <= gy1:
+                    raise ValueError(f'导线 {wire["id"]} 穿越断开闸刀触点间隙区，请改道绕开')
+            for cx, cy, cr in keepout_circles:
+                if math.hypot(p[0] - cx, p[1] - cy) < cr:
+                    raise ValueError(f'导线 {wire["id"]} 穿过小灯泡玻璃泡禁区，请从外侧绕行')
         actual_pairs.append(tuple(sorted((a, b))))
+        wire_records.append((wire, a, b, pts))
+
+    # Co-terminal separability & non-junction crossing checks
+    for i in range(len(wire_records)):
+        w1, a1, b1, pts1 = wire_records[i]
+        for j in range(i + 1, len(wire_records)):
+            w2, a2, b2, pts2 = wire_records[j]
+            shared = {a1, b1} & {a2, b2}
+            if shared:
+                # Check if non-endpoint region overlaps heavily (> 35% of shorter wire within 1.2 units)
+                shorter, longer = (pts1, pts2) if len(pts1) <= len(pts2) else (pts2, pts1)
+                mid_pts = [p for p in shorter if all(math.dist(p, anchors[s]) > 6.0 for s in shared)]
+                if len(mid_pts) >= 4:
+                    close = sum(1 for p in mid_pts if any(_point_to_segment_dist(p, s0, s1) <= 1.2
+                                                          for s0, s1 in zip(longer, longer[1:])))
+                    if close / len(mid_pts) > 0.35:
+                        raise ValueError(f'共端导线 {w1["id"]} 与 {w2["id"]} 重叠难以追踪，请分开路由')
+            elif junction_coords:
+                for sa0, sa1 in zip(pts1, pts1[1:]):
+                    for sb0, sb1 in zip(pts2, pts2[1:]):
+                        ix = _segments_intersect(sa0, sa1, sb0, sb1)
+                        if ix and any(math.dist(ix, jpos) <= 3.0 for jpos in junction_coords):
+                            raise ValueError(f'无连接交叉导线 {w1["id"]} 与 {w2["id"]} 交点处不得画节点圆点')
 
     expected_sorted = sorted(expected_pairs)
     actual_sorted = sorted(actual_pairs)
@@ -1131,10 +1392,17 @@ def validate_data_space(elements, data_spaces, readings, understanding):
     for rd_spec in ds_spec.get('readings', []):
         cid = rd_spec.get('component_id')
         expected_val = num(rd_spec.get('value'), 'reading.value')
-        tol_val = num(rd_spec.get('tolerance', 0.05), 'reading.tolerance')
         if cid not in readings:
             raise ValueError(f'data_space.readings 找不到仪表/温度计组件：{cid}')
         rd = readings[cid]
+        min_div = rd.get('min_division')
+        if rd['kind'] in {'phys_meter', 'meter_dial'} and min_div is not None:
+            default_tol = min(0.05, 0.25 * min_div)
+            tol_val = num(rd_spec.get('tolerance', default_tol), 'reading.tolerance')
+            if tol_val >= 0.5 * min_div:
+                raise ValueError(f'仪表 {cid} 读数容差 {tol_val:g} 必须严格小于半个最小分度（{0.5 * min_div:g}）')
+        else:
+            tol_val = num(rd_spec.get('tolerance', 0.05), 'reading.tolerance')
         if rd['kind'] in {'thermometer', 'clinical_thermometer'}:
             col = by_id.get(f'{cid}/column')
             if col is None:
@@ -1150,7 +1418,20 @@ def validate_data_space(elements, data_spaces, readings, understanding):
                 actual_val = lo + (actual_end - y_low) / (y_high - y_low) * (hi - lo)
             if abs(actual_val - expected_val) > tol_val:
                 raise ValueError(f'组件 {cid} 实际渲染液柱读数 {actual_val:.3f} 与期望 {expected_val:g} 偏差超过 {tol_val:g}')
-        elif rd['kind'] == 'phys_meter':
+        elif rd['kind'] in {'phys_meter', 'meter_dial'}:
+            wired_terms = rd.get('wired_terminals') or []
+            ranges = rd.get('ranges') or []
+            if len(ranges) == 2 and wired_terms:
+                pos_terms = [t for t in wired_terms if t not in {'-', 'neg'}]
+                if len(pos_terms) == 1:
+                    try:
+                        t_num = float(pos_terms[0])
+                        active_hi = ranges[rd['needle_range']][1]
+                        if abs(t_num - active_hi) > 1e-6:
+                            raise ValueError(f'仪表 {cid} 接线端子 {pos_terms[0]} 与当前读数量程上限 {active_hi:g} 不符')
+                    except ValueError as exc:
+                        if '不符' in str(exc):
+                            raise
             needle = by_id.get(f'{cid}/needle')
             if needle is None:
                 raise ValueError(f'组件 {cid} 缺少指针图元 {cid}/needle')
@@ -1240,6 +1521,108 @@ def check_label_overlaps(elements, font_path=None, pad=0.0):
     return overlaps
 
 
+def _segment_intersects_box(a, b, box):
+    x0, y0, x1, y1 = box
+    if (a[0] < x0 and b[0] < x0) or (a[0] > x1 and b[0] > x1):
+        return False
+    if (a[1] < y0 and b[1] < y0) or (a[1] > y1 and b[1] > y1):
+        return False
+    steps = max(2, min(24, math.ceil(math.dist(a, b) / 2.0)))
+    for i in range(steps + 1):
+        t = i / steps
+        px = a[0] + (b[0] - a[0]) * t
+        py = a[1] + (b[1] - a[1]) * t
+        if x0 <= px <= x1 and y0 <= py <= y1:
+            return True
+    return False
+
+
+def _point_to_box_dist(p, box):
+    dx = max(box[0] - p[0], 0.0, p[0] - box[2])
+    dy = max(box[1] - p[1], 0.0, p[1] - box[3])
+    return math.hypot(dx, dy)
+
+
+def check_label_element_collisions(elements, font_path=None):
+    """Return list of (label_id, element_id) pairs where a non-symbol label visibly collides with lines/shapes."""
+    from figure_drawing import samples
+    labels = []
+    for e in elements:
+        if isinstance(e, dict) and e.get('kind') == 'label' and not e.get('symbol'):
+            bx = label_box(e, font_path)
+            ix = min(2.0, (bx[2] - bx[0]) * 0.22)
+            iy = min(2.0, (bx[3] - bx[1]) * 0.22)
+            shrunk = [bx[0] + ix, bx[1] + iy, bx[2] - ix, bx[3] - iy]
+            if shrunk[0] < shrunk[2] and shrunk[1] < shrunk[3]:
+                labels.append((e['id'], bx, shrunk))
+    if not labels:
+        return []
+    collisions = []
+    for el in elements:
+        if not isinstance(el, dict) or el.get('kind') == 'label':
+            continue
+        pts = samples(el)
+        if not pts:
+            continue
+        is_open_line = el.get('kind') in {'line', 'polyline'} and not el.get('connection')
+        for lid, full_box, shrunk in labels:
+            # Allow deliberate leader lines whose endpoint terminates right beside the label box
+            if is_open_line and (_point_to_box_dist(pts[0], full_box) <= 6.0 or _point_to_box_dist(pts[-1], full_box) <= 6.0):
+                continue
+            hit = False
+            if len(pts) == 1:
+                hit = shrunk[0] <= pts[0][0] <= shrunk[2] and shrunk[1] <= pts[0][1] <= shrunk[3]
+            else:
+                for p0, p1 in zip(pts, pts[1:]):
+                    if _segment_intersects_box(p0, p1, shrunk):
+                        hit = True
+                        break
+            if hit:
+                collisions.append((lid, el['id']))
+    return collisions
+
+
+def _expand_template_instances(scene):
+    templates = scene.pop('templates', None)
+    if not any(isinstance(e, dict) and e.get('kind') == 'instance' for e in scene['elements']):
+        return scene['elements']
+    if not isinstance(templates, dict):
+        raise ValueError('使用 instance 时必须定义 scene.templates')
+    out = []
+    for el in scene['elements']:
+        if not isinstance(el, dict) or el.get('kind') != 'instance':
+            out.append(el)
+            continue
+        tname = el.get('template')
+        if tname not in templates or not isinstance(templates[tname], list):
+            raise ValueError(f'找不到模板 {tname!r}')
+        dx, dy = pt(el.get('at', [0, 0]), f'instance {el.get("id")} 的 at')
+        prefix = el.get('id_prefix') or f'{el.get("id", tname)}_'
+        obj_map = el.get('object_map', {})
+        param_ov = el.get('param_overrides', {})
+        for tpl_item in templates[tname]:
+            item = deepcopy(tpl_item)
+            raw_id = item['id']
+            item['id'] = f'{prefix}{raw_id}'
+            if 'object_id' in item:
+                item['object_id'] = obj_map.get(item['object_id'], f'{prefix}{item["object_id"]}')
+            if raw_id in param_ov and isinstance(param_ov[raw_id], dict):
+                item.setdefault('params', {}).update(param_ov[raw_id])
+            if 'from' in item and isinstance(item['from'], str) and '.' in item['from']:
+                c, t = item['from'].split('.', 1)
+                item['from'] = f'{prefix}{c}.{t}'
+            if 'to' in item and isinstance(item['to'], str) and '.' in item['to']:
+                c, t = item['to'].split('.', 1)
+                item['to'] = f'{prefix}{c}.{t}'
+            if 'axes' in item and isinstance(item['axes'], str):
+                item['axes'] = f'{prefix}{item["axes"]}'
+            if 'via' in item and isinstance(item['via'], list):
+                item['via'] = [[round(v[0] + dx, 4), round(v[1] + dy, 4)] for v in item['via']]
+            shift(item, dx, dy)
+            out.append(item)
+    return out
+
+
 def expand_scene(scene, *, understanding=None, font_path=None):
     """Return a new scene containing only figure_drawing primitives; the input is not modified."""
     if not isinstance(scene, dict) or not isinstance(scene.get('elements'), list):
@@ -1247,10 +1630,14 @@ def expand_scene(scene, *, understanding=None, font_path=None):
     has_v11_checks = isinstance(understanding, dict) and bool(
         set(understanding) & {'terminal_connections', 'data_space', 'state_checks'}
     )
+    has_templates = 'templates' in scene or any(
+        isinstance(e, dict) and e.get('kind') == 'instance' for e in scene['elements']
+    )
     if (not any(isinstance(e, dict) and e.get('kind') in EXTENDED for e in scene['elements'])
-            and 'fit' not in scene and not has_v11_checks):
+            and 'fit' not in scene and not has_v11_checks and not has_templates):
         return scene  # 0.6.0 scenes pass through untouched
     scene = deepcopy(scene)
+    scene['elements'] = _expand_template_instances(scene)
     kinds = params = None
     if isinstance(understanding, dict) and isinstance(understanding.get('objects'), list):
         kinds = {o.get('id'): o.get('kind') for o in understanding['objects'] if isinstance(o, dict)}
@@ -1259,8 +1646,9 @@ def expand_scene(scene, *, understanding=None, font_path=None):
         eid = element.get('id') if isinstance(element, dict) else None
         if isinstance(eid, str) and '/' in eid:
             raise ValueError(f'元素 id 不能包含 "/"（保留给组件展开）：{eid}')
-    terminals, owners, junctions, circuit_ids = {}, {}, {}, set()
+    terminals, owners, junctions, circuit_ids, physical_ids = {}, {}, {}, set(), set()
     data_spaces, readings = {}, {}
+    gap_boxes, keepout_circles = [], []
     elements = []
     for element in scene['elements']:
         if not isinstance(element, dict):
@@ -1275,8 +1663,14 @@ def expand_scene(scene, *, understanding=None, font_path=None):
                 data_spaces[element['id']] = meta['data_space']
             if 'reading' in meta:
                 readings[element['id']] = meta['reading']
+            if 'gap_box' in meta:
+                gap_boxes.append(meta['gap_box'])
+            if 'keepout_circles' in meta:
+                keepout_circles.extend(meta['keepout_circles'])
             if element.get('type') in CIRCUIT_TYPES:
                 circuit_ids.add(element['id'])
+            if element.get('type') in PHYSICAL_ELECTRICAL_TYPES:
+                physical_ids.add(element['id'])
         elif element.get('kind') == 'junction':
             unknown = set(element) - JUNCTION_KEYS
             if unknown:
@@ -1350,6 +1744,9 @@ def expand_scene(scene, *, understanding=None, font_path=None):
         route = element.get('route', 'hv')
         if route not in ROUTES:
             raise ValueError(f'导线 {wid} 的 route 只能为 {sorted(ROUTES)}')
+        str_ends = [element[k].partition('.')[0] for k in ('from', 'to') if isinstance(element.get(k), str)]
+        if route == 'curve' and str_ends and all(e in circuit_ids and e not in physical_ids for e in str_ends):
+            raise ValueError(f'符号电路导线 {wid} 必须走横平竖直折线，不能使用 curve 曲线')
         via = element.get('via', [])
         if not isinstance(via, list):
             raise ValueError(f'导线 {wid} 的 via 必须是点列表')
@@ -1363,9 +1760,9 @@ def expand_scene(scene, *, understanding=None, font_path=None):
                 raise ValueError(f'导线 {wid} 两端属于同一对象 {a}，请写明 connection 或检查端点')
             connection = [a, b]
         # Circuit wires share the symbol stroke (19.1); apparatus connections keep the general 1.5.
-        str_ends = [element[k].partition('.')[0] for k in ('from', 'to') if isinstance(element.get(k), str)]
         default_width = CIRCUIT_STROKE if str_ends and all(e in circuit_ids for e in str_ends) else 1.5
-        out = {'id': wid, 'kind': 'line' if len(points) == 2 else 'polyline', 'points': points,
+        out_kind = 'curve' if route == 'curve' else ('line' if len(points) == 2 else 'polyline')
+        out = {'id': wid, 'kind': out_kind, 'points': points,
                'connection': connection, 'stroke_width': element.get('stroke_width', default_width)}
         for key in ('dash', 'arrow'):
             if key in element:
@@ -1384,7 +1781,13 @@ def expand_scene(scene, *, understanding=None, font_path=None):
                     anchors[f'{cid}.{tname}'] = [round(pos[0] + dx, 4), round(pos[1] + dy, 4)]
             for jid, (pos, _) in junctions.items():
                 anchors[jid] = [round(pos[0] + dx, 4), round(pos[1] + dy, 4)]
-            validate_terminal_connections(scene['elements'], anchors, understanding)
+            shifted_keepouts = {
+                'gap_boxes': [[round(b[0] + dx, 4), round(b[1] + dy, 4),
+                               round(b[2] + dx, 4), round(b[3] + dy, 4)] for b in gap_boxes],
+                'circles': [[round(c[0] + dx, 4), round(c[1] + dy, 4), c[2]] for c in keepout_circles],
+                'junctions': [[round(pos[0] + dx, 4), round(pos[1] + dy, 4)] for pos, _ in junctions.values()],
+            }
+            validate_terminal_connections(scene['elements'], anchors, understanding, keepouts=shifted_keepouts)
         if 'data_space' in understanding:
             shifted_ds = {
                 cid: {**ds, 'origin': [round(ds['origin'][0] + dx, 4), round(ds['origin'][1] + dy, 4)]}
@@ -1476,9 +1879,11 @@ def next_free(directory, stem, suffix):
     return path
 
 
-def preview(scene_path, output_dir, *, understanding_path=None, font_path=None):
+def preview(scene_path, output_dir, *, understanding_path=None, font_path=None, image_format='svg'):
     """Expand, validate and render to a scratch directory; never part of the reviewed pipeline."""
-    from figure_drawing import render
+    from figure_drawing import IMAGE_FORMATS, render
+    if image_format not in IMAGE_FORMATS:
+        raise ValueError(f'image_format 只能为 {IMAGE_FORMATS}')
     scene = json.loads(Path(scene_path).read_text(encoding='utf-8'))
     if isinstance(scene, dict) and 'scene' in scene and 'elements' not in scene:
         scene = scene['scene']
@@ -1487,13 +1892,18 @@ def preview(scene_path, output_dir, *, understanding_path=None, font_path=None):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     expanded = expand_scene(scene, understanding=understanding, font_path=font_path)
-    png, svg = next_free(output_dir, 'preview', '.png'), next_free(output_dir, 'preview', '.svg')
+    svg = next_free(output_dir, 'preview', '.svg') if image_format in {'svg', 'both'} else None
+    png = next_free(output_dir, 'preview', '.png') if image_format in {'png', 'both'} else None
     data = next_free(output_dir, 'expanded', '.json')
-    render(expanded, svg, png, understanding=understanding, font_path=font_path)
+    render(expanded, svg_path=svg, png_path=png, understanding=understanding, font_path=font_path)
     with data.open('x', encoding='utf-8') as stream:
         json.dump(expanded, stream, ensure_ascii=False, indent=2)
-    return {'png': str(png), 'svg': str(svg), 'expanded': str(data),
-            'width': expanded['width'], 'height': expanded['height']}
+    out = {'expanded': str(data), 'width': expanded['width'], 'height': expanded['height'], 'image_format': image_format}
+    if svg is not None:
+        out['svg'] = str(svg)
+    if png is not None:
+        out['png'] = str(png)
+    return out
 
 
 def main():
@@ -1506,6 +1916,7 @@ def main():
     p.add_argument('--understanding', help='Source understanding; defaults to scene.structure')
     p.add_argument('--output-dir', required=True)
     p.add_argument('--font')
+    p.add_argument('--image-format', choices=('svg', 'png', 'both'), default='svg')
     sub.add_parser('list', help='List component types and their params')
     args = parser.parse_args()
     try:
@@ -1513,7 +1924,8 @@ def main():
             result = {name: {'params': sorted(params), 'orientations': sorted(turns)}
                       for name, (_, params, turns) in COMPONENTS.items()}
         else:
-            result = preview(args.scene, args.output_dir, understanding_path=args.understanding, font_path=args.font)
+            result = preview(args.scene, args.output_dir, understanding_path=args.understanding,
+                             font_path=args.font, image_format=args.image_format)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         print(json.dumps({'error': str(exc)}, ensure_ascii=False))
         sys.exit(1)

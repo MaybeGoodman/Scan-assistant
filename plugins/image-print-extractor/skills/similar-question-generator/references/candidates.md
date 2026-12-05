@@ -1,6 +1,6 @@
 # 候选文件格式
 
-每个候选是一道完整新题，单独存成一个 UTF-8 JSON 文件，放在源 JSON 所在目录内，配图路径相对该目录。`submit` 会冻结候选 JSON 和每张配图（PNG，以及有的 SVG）的副本并记录哈希；交付只使用这些冻结副本，并重新核对冻结副本和原文件的哈希：提交后原图被改动或删除，交付会被拒绝，需修正后重新提交该变式。
+每个候选是一道完整新题，单独存成一个 UTF-8 JSON 文件，放在源 JSON 所在目录内，配图路径相对该目录（纯矢量模式可直接引用 `.svg`，双格式或显式 PNG 模式引用 `.png`/`.svg`）。`submit` 会冻结候选 JSON 和每张配图（SVG 记 `svg_frozen`/`svg_sha256`，PNG 记 `frozen`/`sha256`）的副本并记录哈希；交付只使用这些冻结副本，并重新核对冻结副本和原文件的哈希：提交后原图被改动或删除，交付会被拒绝，需修正后重新提交该变式。
 
 ```json
 {
@@ -56,7 +56,7 @@
 - `subquestions` 的 `number` 与原题逐一对应，`depends_on` 写所依赖小问的编号。
 - 每个块只能属于一处：题干（`stem`）、共享材料（`materials`）或某一个小问。不同小问不得引用同一个块，小问也不得引用题干块；每个小问至少有一个带文字的题面块。复用别处的块冒充某一小问会被判为失败。
 - 题面中不得出现 `〔〕`、`XXX`、`status: unresolved` 的表达式、`role: uncertain` 或插图占位。新题没有“原文”可推断，出现这些即判为失败，不计入合格数，改好后作为新候选重新提交。
-- 每张配图都要在 `review.figures` 中有一条视觉复核：`id` 对应图块，`sha256`（有 SVG 时另加 `svg_sha256`）是实际查看的文件哈希，`reviewed_by` 为 `host_vision`，`status` 为 `pass`，四项 `checks` 如实逐项核对后才能为 `true`。哈希不符、缺项或任一项为 `false`，候选不通过。不得照抄示例或一律填 true。
+- 每张配图都要在 `review.figures` 中有一条视觉复核：`id` 对应图块，按实际格式填 `svg_sha256`（SVG）和／或 `sha256`（PNG）并与实际文件哈希一致，`reviewed_by` 为 `host_vision`，`status` 为 `pass`，四项 `checks` 如实逐项核对后才能为 `true`。哈希不符、缺项或任一项为 `false`，候选不通过。不得照抄示例或一律填 true。
 - `internal.answers` 每个小问一条，没有小问时 `item` 写 `"all"`。
 - `design.open_task: true` 表示开放写作或开放实验题，此时必须提供 `rubric` 检查。
 

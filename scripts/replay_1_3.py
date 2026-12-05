@@ -51,14 +51,15 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fixture', type=Path)
-    parser.add_argument('--source-pdf', required=True, type=Path)
+    parser.add_argument('--source-pdf', type=Path,
+                        help='Optional path to 测试-1.pdf; verified against PDF_HASH when provided')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--skip-render', action='store_true', help='Run the independent OOXML check only')
     args = parser.parse_args()
     fixture, output = args.fixture.resolve(), args.output.resolve()
     if output.is_relative_to(fixture):
         raise ValueError('Keep replay outputs outside the fixed evidence directory')
-    if sha256(args.source_pdf) != PDF_HASH:
+    if args.source_pdf is not None and sha256(args.source_pdf) != PDF_HASH:
         raise ValueError('Source PDF hash mismatch')
     for name, expected in HASHES.items():
         if sha256(fixture / name) != expected:

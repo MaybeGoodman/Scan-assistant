@@ -72,11 +72,16 @@ class LabelTypographyTests(unittest.TestCase):
         result = render(s, self.root / 'a.svg', self.root / 'a.png', understanding=s['structure'])
         self.assertNotIn('font_fallback', result)
         svg = (self.root / 'a.svg').read_text(encoding='utf-8')
-        self.assertIn('STIX Two Text', svg)
-        self.assertIn('font-style="italic">F<', svg)
-        self.assertIn('font-size="12.6">1<', svg)
-        self.assertNotIn('font-style="italic">1<', svg)
+        self.assertNotIn('<text', svg)
+        self.assertIn('data-role="label"', svg)
         safe_svg(self.root / 'a.svg')
+        render(s, self.root / 'a_text.svg', understanding=s['structure'], outline_text=False)
+        svg_txt = (self.root / 'a_text.svg').read_text(encoding='utf-8')
+        self.assertIn('STIX Two Text', svg_txt)
+        self.assertIn('font-style="italic">F<', svg_txt)
+        self.assertIn('font-size="12.6">1<', svg_txt)
+        self.assertNotIn('font-style="italic">1<', svg_txt)
+        safe_svg(self.root / 'a_text.svg')
 
     def test_explicit_font_is_final_and_missing_font_still_fails(self):
         s = scene()
@@ -207,7 +212,9 @@ class CircuitSymbolTests(unittest.TestCase):
             root = Path(temp)
             result = render(value, root / 'c.svg', root / 'c.png', understanding=source)
             self.assertNotIn('font_fallback', result)
-            self.assertIn('font-style="italic">L<', (root / 'c.svg').read_text(encoding='utf-8'))
+            self.assertNotIn('<text', (root / 'c.svg').read_text(encoding='utf-8'))
+            render(value, root / 'c_text.svg', understanding=source, outline_text=False)
+            self.assertIn('font-style="italic">L<', (root / 'c_text.svg').read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':

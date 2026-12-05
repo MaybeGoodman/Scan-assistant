@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "image-print-extractor",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "source": {
         "source": "local",
         "path": "./plugins/image-print-extractor"

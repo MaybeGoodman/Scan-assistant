@@ -100,7 +100,8 @@ IMAGE_TOKEN = '⟦图⟧'
 R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
 V = 'urn:schemas-microsoft-com:vml'
-NS.update(r=R, a=A, v=V)
+ASVG = 'http://schemas.microsoft.com/office/drawing/2016/SVG/main'
+NS.update(r=R, a=A, v=V, asvg=ASVG)
 WORD_VALUE = f'{{{W}}}val'
 QUESTION_START = re.compile(r'^\s*([0-9０-９]{1,3})[.．、)）](?![0-9０-９])')
 
@@ -278,6 +279,21 @@ def _embedded_image(blip, rels, parts, source_part):
     if resolved not in parts:
         raise ValueError(f'embedded image target missing for {embed}: {resolved}')
     raw = parts[resolved]
+    if resolved.lower().endswith('.svg') or blip.tag == f'{{{ASVG}}}svgBlip':
+        from figure_drawing import safe_svg_bytes
+        try:
+            root = safe_svg_bytes(raw)
+            vb = root.get('viewBox')
+            if vb:
+                parts_vb = [float(v) for v in vb.split()]
+                vb_size = [parts_vb[2], parts_vb[3]]
+            else:
+                vb_size = [float(root.get('width', 0)), float(root.get('height', 0))]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f'embedded SVG is invalid or unsafe: {resolved} ({exc})') from exc
+        if vb_size[0] <= 0 or vb_size[1] <= 0:
+            raise ValueError(f'embedded SVG has invalid dimensions: {resolved}')
+        return {'sha256': sha256(raw).hexdigest(), 'svg_viewbox': vb_size, 'vml_crop': None}, raw
     try:
         with Image.open(BytesIO(raw)) as image:
             image.load()
@@ -301,7 +317,7 @@ def _relationships(part, parts):
 def _pictures(node, part, parts, context, problems, pictures, raw_images):
     rels = _relationships(part, parts)
     for drawing in node.xpath('descendant-or-self::w:drawing | descendant-or-self::w:pict', namespaces=NS):
-        items = drawing.xpath('.//a:blip | .//v:imagedata', namespaces=NS)
+        items = drawing.xpath('.//a:blip | .//v:imagedata | .//asvg:svgBlip', namespaces=NS)
         # Text boxes and other harmless non-picture shapes have no image relationship.
         if not items and not drawing.xpath('.//*[local-name()="pic" or local-name()="blipFill"]', namespaces=NS):
             continue
@@ -313,6 +329,14 @@ def _pictures(node, part, parts, context, problems, pictures, raw_images):
         for item in items:
             try:
                 signature, raw = _embedded_image(item, rels, parts, part)
+                if 'svg_viewbox' in signature:
+                    extents = picture['layout'].get('shape_extents', [])
+                    if extents:
+                        cx = int(extents[0].get('cx', 0))
+                        cy = int(extents[0].get('cy', 0))
+                        vw, vh = signature['svg_viewbox']
+                        if cx <= 0 or cy <= 0 or abs((cx / cy) - (vw / vh)) / max(vw / vh, 1e-6) > 0.02:
+                            problems.append(f'{location}: SVG viewBox aspect ratio mismatch')
                 picture['assets'].append(signature)
                 raw_images.append(raw)
             except ValueError as exc:
@@ -447,6 +471,19 @@ def consistency(path, document, *, source=None, chemistry_format='native'):
     body_pictures = [item for item in actual['pictures'] if item['part'] == 'word/document.xml']
     if len(images) != len(body_pictures):
         result['problems'].append(f'图片数量不一致：JSON {len(images)}，Word {len(body_pictures)}')
+    if source is not None and len(images) == len(body_pictures):
+        for item, block in zip(body_pictures, images):
+            redraw = block.get('redraw') or {}
+            expect_svg = (
+                str(block.get('path', '')).lower().endswith('.svg')
+                or redraw.get('image_format') in {'svg', 'both'}
+            )
+            if expect_svg and redraw.get('svg_sha256'):
+                svg_hashes = [a.get('sha256') for a in item.get('assets', []) if 'svg_viewbox' in a]
+                if not svg_hashes:
+                    result['problems'].append(f'{_picture_location(item)} 缺少 SVG 矢量资产')
+                elif redraw['svg_sha256'] not in svg_hashes:
+                    result['problems'].append(f'{_picture_location(item)} 内嵌 SVG 与已审核 svg_sha256 不一致')
     # Report the source association alongside the verified Word picture slot.
     result['picture_associations'] = [
         {'image': item['image'], 'block': item['block'], 'question': item['question'],
