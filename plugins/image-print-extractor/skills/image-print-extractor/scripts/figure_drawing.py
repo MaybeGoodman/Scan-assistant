@@ -40,8 +40,17 @@ SERIF_FONTS = {
 }
 SANS_FONTS = ['C:/Windows/Fonts/arial.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
               '/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf', 'DejaVuSans.ttf']
-CJK_FONTS = ['C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/simsun.ttc',
-             '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc']
+CJK_FONTS = [
+    'C:/Windows/Fonts/msyh.ttc',
+    'C:/Windows/Fonts/simsun.ttc',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+    '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+    '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+    '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
+    '/System/Library/Fonts/Supplemental/Songti.ttc',
+    '/System/Library/Fonts/STHeiti Light.ttc',
+]
 SVG_FONT_FAMILY = 'STIX Two Text,Times New Roman,Latin Modern Roman,Liberation Serif,Noto Sans CJK SC,Microsoft YaHei,serif'
 # Multi-letter tokens that are set upright even though they are all letters (units, function names).
 UPRIGHT_WORDS = {'cm', 'mm', 'km', 'kg', 'mL', 'ml', 'min', 'Pa', 'kPa', 'Hz', 'kW', 'kN', 'sin', 'cos', 'tan',
@@ -387,7 +396,7 @@ def _truetype(path_str, size):
 @functools.lru_cache(maxsize=32)
 def _ttfont(path_str, font_index=0):
     from fontTools.ttLib import TTFont
-    tt = TTFont(path_str, fontNumber=font_index)
+    tt = TTFont(path_str, fontNumber=font_index, lazy=True)
     return tt, tt.getBestCmap() or {}, tt.getGlyphSet(), tt['hmtx'], tt['head'].unitsPerEm
 
 

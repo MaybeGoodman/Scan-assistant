@@ -36,8 +36,8 @@
     {
       "figure": null,
       "validation": {
-        "source_sha256": "3459b4f64cc8bb6a516b3c0562e409e7e94eb1e62a96996b993eef6f6c47556b",
-        "svg_sha256": "3459b4f64cc8bb6a516b3c0562e409e7e94eb1e62a96996b993eef6f6c47556b",
+        "source_sha256": "57387e7a1cef2e139eaf305ffc77e99db329999354408049f8fd6b67446474c1",
+        "svg_sha256": "57387e7a1cef2e139eaf305ffc77e99db329999354408049f8fd6b67446474c1",
         "drawing_method": "structured",
         "image_format": "svg",
         "review": {
@@ -57,8 +57,8 @@
             "no_unrelated_elements": true,
             "scientific_meaning": true
           },
-          "source_sha256": "3459b4f64cc8bb6a516b3c0562e409e7e94eb1e62a96996b993eef6f6c47556b",
-          "svg_sha256": "3459b4f64cc8bb6a516b3c0562e409e7e94eb1e62a96996b993eef6f6c47556b"
+          "source_sha256": "57387e7a1cef2e139eaf305ffc77e99db329999354408049f8fd6b67446474c1",
+          "svg_sha256": "57387e7a1cef2e139eaf305ffc77e99db329999354408049f8fd6b67446474c1"
         }
       }
     },
@@ -94,8 +94,8 @@
     {
       "figure": null,
       "validation": {
-        "source_sha256": "8735a1c589c9dadfdbca8ccefc80abbcd6f18455ba80f0d0ea5fc29d227683f8",
-        "svg_sha256": "8735a1c589c9dadfdbca8ccefc80abbcd6f18455ba80f0d0ea5fc29d227683f8",
+        "source_sha256": "eca653629966847d3e7faee36c4ebeec6a9901ce15995a1adc4f030bb9bec32e",
+        "svg_sha256": "eca653629966847d3e7faee36c4ebeec6a9901ce15995a1adc4f030bb9bec32e",
         "drawing_method": "structured",
         "image_format": "svg",
         "review": {
@@ -115,8 +115,8 @@
             "no_unrelated_elements": true,
             "scientific_meaning": true
           },
-          "source_sha256": "8735a1c589c9dadfdbca8ccefc80abbcd6f18455ba80f0d0ea5fc29d227683f8",
-          "svg_sha256": "8735a1c589c9dadfdbca8ccefc80abbcd6f18455ba80f0d0ea5fc29d227683f8"
+          "source_sha256": "eca653629966847d3e7faee36c4ebeec6a9901ce15995a1adc4f030bb9bec32e",
+          "svg_sha256": "eca653629966847d3e7faee36c4ebeec6a9901ce15995a1adc4f030bb9bec32e"
         }
       }
     },

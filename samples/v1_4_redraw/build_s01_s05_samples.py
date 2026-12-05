@@ -109,7 +109,7 @@ def build_s02_scene():
         ],
     )
     scene = {
-        'width': 540, 'height': 295, 'structure': u,
+        'width': 540, 'height': 306, 'structure': u,
         'elements': [
             {'id': 'B', 'kind': 'component', 'type': 'phys_battery', 'object_id': 'B',
              'at': [180, 62], 'params': {'cells': 3, 'positive': 'a', 'style': 'accumulator'}},
@@ -200,7 +200,7 @@ def build_s04_tiles():
             ('lbl_f', 'lamp', {'runs': [{'text': '燃料', 'style': 'upright'}, {'text': fuel_text, 'style': 'upright'}]}),
         ])
         sc = {
-            'width': 210, 'height': 245, 'structure': u,
+            'width': 218, 'height': 245, 'structure': u,
             'templates': {
                 'heater': [
                     {'id': 'stand', 'kind': 'component', 'type': 'iron_stand', 'object_id': 'stand',
@@ -219,14 +219,14 @@ def build_s04_tiles():
                  'object_map': {'stand': 'stand', 'net': 'net', 'lamp': 'lamp', 'beaker': 'beaker', 'therm': 'therm'}},
                 {'id': 'ptr_t', 'kind': 'line', 'points': [[80, 48], [142, 48]], 'stroke_width': 0.9},
                 {'id': 'lbl_t', 'kind': 'label', 'object_id': 'therm', 'label_id': 'lbl_t',
-                 'at': [146, 52], 'anchor': 'start', 'size': 11, 'runs': [{'text': '温度计', 'style': 'upright'}]},
+                 'at': [148, 52], 'anchor': 'start', 'size': 11, 'runs': [{'text': '温度计', 'style': 'upright'}]},
                 {'id': 'ptr_l', 'kind': 'line', 'points': [[105, 120], [142, 120]], 'stroke_width': 0.9},
                 {'id': 'lbl_l', 'kind': 'label', 'object_id': 'beaker', 'label_id': 'lbl_l',
-                 'at': [146, 124], 'anchor': 'start', 'size': 11,
+                 'at': [148, 124], 'anchor': 'start', 'size': 11,
                  'runs': [{'text': '液体', 'style': 'upright'}, {'text': liq_text, 'style': 'italic'}]},
                 {'id': 'ptr_f', 'kind': 'line', 'points': [[98, 210], [142, 210]], 'stroke_width': 0.9},
                 {'id': 'lbl_f', 'kind': 'label', 'object_id': 'lamp', 'label_id': 'lbl_f',
-                 'at': [146, 214], 'anchor': 'start', 'size': 11,
+                 'at': [148, 214], 'anchor': 'start', 'size': 11,
                  'runs': [{'text': '燃料', 'style': 'upright'}, {'text': fuel_text, 'style': 'upright'}]},
             ],
         }
@@ -266,7 +266,7 @@ def build_s04_tiles():
         {'id': 'lbl_a', 'kind': 'label', 'object_id': 'line_a', 'label_id': 'lbl_a',
          'at': [ox + 3.8 * sx, oy - 33 * sy], 'anchor': 'middle', 'size': 11, 'runs': [{'text': 'a', 'style': 'italic'}]},
     ]
-    sc_ding = {'width': 265, 'height': 245, 'structure': u_ding, 'elements': elems}
+    sc_ding = {'width': 282, 'height': 245, 'structure': u_ding, 'elements': elems}
     sc_jia, u_jia = sub_apparatus('a', '1')
     sc_yi, u_yi = sub_apparatus('b', '1')
     sc_bing, u_bing = sub_apparatus('a', '2')

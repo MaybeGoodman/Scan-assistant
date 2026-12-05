@@ -2,6 +2,7 @@
 from copy import deepcopy
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -26,7 +27,7 @@ from docx_audit import audit, consistency, document_signature  # noqa: E402
 from export_docx import export_docx  # noqa: E402
 from export_page import export as export_html  # noqa: E402
 from figure_drawing import (  # noqa: E402
-    CHECKS, check_black_white, check_print_readability, compose_group_tiles, render, safe_svg, sha256,
+    CHECKS, check_black_white, check_print_readability, compose_group_tiles, pick_font, render, safe_svg, sha256,
     verify_unchanged_svg_regions,
 )
 from figure_workflow import complete, generate, prepare_repair, review_template  # noqa: E402
@@ -34,6 +35,14 @@ import pipeline  # noqa: E402
 import variants  # noqa: E402
 from test_figures import document, reviews, scene as base_scene  # noqa: E402
 from test_redraw_v1_1 import _fill_reviews, _simple_scene  # noqa: E402
+
+
+def _has_cjk_font():
+    try:
+        pick_font(16, '液体')
+        return True
+    except ValueError:
+        return False
 
 
 def _write_json(path, obj):
@@ -220,18 +229,18 @@ class RedrawV14Tests(unittest.TestCase):
         self.assertEqual(bad_l['records'][0]['state'], 'needs_retry')
         self.assertIn('terminal_connections', bad_l['records'][0]['reason'])
 
-    def test_a04_fonttools_outlining_mixed_runs_and_supersampled_png_aa(self):
+    def test_a04_fonttools_outlining_and_supersampled_png_aa(self):
         u = {'objects': [{'id': 'b', 'kind': 'beaker'}], 'connections': [], 'facts': {},
-             'labels': [{'id': 'lbl', 'target': 'b', 'runs': [{'text': '液体'}, {'text': 'a'}]}]}
+             'labels': [{'id': 'lbl', 'target': 'b', 'runs': [{'text': 'F'}, {'text': '1', 'script': 'sub'}]}]}
         sc = {
             'width': 220, 'height': 160, 'structure': u,
             'elements': [
                 {'id': 'b', 'kind': 'line', 'object_id': 'b', 'points': [[20, 20], [180, 140]]},
                 {'id': 'lbl', 'kind': 'label', 'object_id': 'b', 'label_id': 'lbl', 'at': [110, 40],
-                 'runs': [{'text': '液体'}, {'text': 'a'}]},
+                 'runs': [{'text': 'F'}, {'text': '1', 'script': 'sub'}]},
             ],
         }
-        svg_p, png_p = self.root / 'mix.svg', self.root / 'mix.png'
+        svg_p, png_p = self.root / 'vec.svg', self.root / 'vec.png'
         render(sc, svg_p, png_p, understanding=u, outline_text=True)
         svg_txt = svg_p.read_text(encoding='utf-8')
         self.assertNotIn('<text', svg_txt)
@@ -253,6 +262,28 @@ class RedrawV14Tests(unittest.TestCase):
             im.save(tinted)
         with self.assertRaises(ValueError):
             check_black_white(tinted)
+
+    def test_a04b_mixed_cjk_latin_runs_outlining_and_split(self):
+        if not _has_cjk_font() and os.environ.get('GITHUB_ACTIONS') != 'true':
+            self.skipTest('No system CJK font installed')
+        u = {'objects': [{'id': 'b', 'kind': 'beaker'}], 'connections': [], 'facts': {},
+             'labels': [{'id': 'lbl', 'target': 'b', 'runs': [{'text': '液体'}, {'text': 'a'}]}]}
+        sc = {
+            'width': 220, 'height': 160, 'structure': u,
+            'elements': [
+                {'id': 'b', 'kind': 'line', 'object_id': 'b', 'points': [[20, 20], [180, 140]]},
+                {'id': 'lbl', 'kind': 'label', 'object_id': 'b', 'label_id': 'lbl', 'at': [110, 40],
+                 'runs': [{'text': '液体'}, {'text': 'a'}]},
+            ],
+        }
+        svg_p, png_p = self.root / 'mix.svg', self.root / 'mix.png'
+        render(sc, svg_p, png_p, understanding=u, outline_text=True)
+        svg_txt = svg_p.read_text(encoding='utf-8')
+        self.assertNotIn('<text', svg_txt)
+        self.assertIn('data-role="label"', svg_txt)
+        self.assertIn('<path', svg_txt)
+        safe_svg(svg_p)
+        check_black_white(png_p)
         # Mixed run outline_text=False keeps STIX italic for 'a' and CJK font for '液体'
         svg_txt_mode = self.root / 'mix_text.svg'
         render(sc, svg_txt_mode, understanding=u, outline_text=False)
@@ -414,6 +445,8 @@ class RedrawV14Tests(unittest.TestCase):
             self.assertEqual(media, ['word/media/image1.svg'])
 
     def test_a07_s01_s05_end_to_end_sample_bundle_builds_cleanly(self):
+        if not _has_cjk_font() and os.environ.get('GITHUB_ACTIONS') != 'true':
+            self.skipTest('No system CJK font installed')
         import build_s01_s05_samples
         out = self.root / 's01_s05_out'
         prv = self.root / 's01_s05_prv'
