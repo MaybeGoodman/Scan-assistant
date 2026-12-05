@@ -10,8 +10,10 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 from time import monotonic
 from _common import BLANK_LATEX, CHEMISTRY_FORMATS, OUTPUT_MODES, PASTE_TARGETS, RUN_ID, local_path, read_json, replace_atomic, sha256, write_new
+from figure_drawing import IMAGE_FORMATS, compose_group_tiles, normalize_image_format, render as render_figure, render_placeholder_svg_tile, render_placeholder_tile
 from select_content import CATEGORIES, SCOPES, select_file
 from figure_workflow import (FALLBACKS, ReviewSubmissionError, check_filled, complete, failed_figures,
                              fallback_choice, figure_activity, generate, plan, prepare_repair,
@@ -50,6 +52,9 @@ class Run:
 
     def images(self):
         return self.base / f'{self.id}-images'
+
+    def preview_dir(self, version=1):
+        return self.work / ('review-previews' if version <= 1 else f'review-previews-v{version}')
 
     def save(self, state):
         if self.state_path.exists():
@@ -130,7 +135,7 @@ def preflight(candidates, source, fmt):
 
     candidates = Path(candidates).resolve()
     document = read_json(candidates)
-    modules = ['PIL']
+    modules = ['PIL', 'fontTools']
     if Path(source).suffix.lower() == '.pdf' or fmt == 'docx':
         modules.append('pypdfium2')
     if fmt == 'docx':
@@ -197,10 +202,12 @@ def export_images_only(source, output, base):
         if block.get('type') == 'image':
             image, svg = figure_assets(base, block)
             fid = (block.get('figure') or {}).get('figure_id') or block.get('figure_id') or f'fig-{len(entries) + 1}'
-            png_name = f'{fid}.png'
-            copies.append((image, output / png_name))
-            row = {'figure_id': fid, 'png': png_name, 'svg': None,
+            row = {'figure_id': fid, 'png': None, 'svg': None,
                    'mode': 'fallback_original' if 'fallback' in block else ('redraw' if 'redraw' in block else 'preserve')}
+            if image is not None:
+                png_name = f'{fid}.png'
+                copies.append((image, output / png_name))
+                row['png'] = png_name
             if svg is not None:
                 svg_name = f'{fid}.svg'
                 copies.append((svg, output / svg_name))
@@ -218,6 +225,113 @@ def export_images_only(source, output, base):
     manifest = {'schema_version': 1, 'delivery': 'final', 'open_review_items': 0,
                 'review_items': [], 'figures': entries,
                 'figure_processing': loaded.get('figure_processing', {})}
+    write_new(output / 'manifest.json', manifest)
+    return manifest
+
+
+def export_format_command(state_path, to_format, output_dir):
+    """Deterministically export SVG/PNG/both from already-reviewed structured scenes without re-understanding."""
+    run, state = load_run(state_path)
+    to_format = normalize_image_format(to_format)
+    output = Path(output_dir).resolve()
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError('Output directory must be new or empty')
+    if not state['files'].get('reviewed_ledger'):
+        raise ValueError('运行尚无已审核的插图台账，无法导出补充格式')
+    ledger = read_json(local_path(run.base, state['files']['reviewed_ledger']))
+    if ledger.get('status') != 'completed':
+        raise ValueError('仅已完成审核的运行可确定性导出补充格式')
+    fig_defs = {f['figure_id']: f for f in ledger['document']['figure_task']['figures']}
+    font_path = state['options'].get('font')
+    fallback = ledger.get('image_fallback', 'placeholder')
+    output.mkdir(parents=True, exist_ok=True)
+    exported = []
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        for record in ledger['records']:
+            fid = record['figure_id']
+            if record.get('state') != 'validated':
+                continue
+            fdef = fig_defs[fid]
+            svg_out = (output / f'{fid}.svg') if to_format in {'svg', 'both'} else None
+            png_out = (output / f'{fid}.png') if to_format in {'png', 'both'} else None
+            row = {'figure_id': fid, 'png': png_out.name if png_out else None,
+                   'svg': svg_out.name if svg_out else None}
+            if record.get('is_group'):
+                sub_defs = {s['subfigure_id']: s for s in fdef['subfigures']}
+                tiles = []
+                for sr in record['subfigures']:
+                    sid = sr['subfigure_id']
+                    sdef = sub_defs[sid]
+                    if sr['state'] == 'validated':
+                        sub_drawing = sdef.get('drawing', {})
+                        tile = {'subfigure_id': sid, 'label': sdef.get('label'), 'is_original_fallback': False}
+                        if 'scene' in sub_drawing:
+                            tsvg = (tmp / f'{fid}-{sid}.svg') if to_format in {'svg', 'both'} else None
+                            tpng = (tmp / f'{fid}-{sid}.png') if to_format in {'png', 'both'} else None
+                            render_figure(sub_drawing['scene'], tsvg, tpng,
+                                          understanding=sdef.get('understanding'), font_path=font_path, outline_text=True)
+                            if tsvg:
+                                tile['svg_path'] = tsvg
+                            if tpng:
+                                tile['png_path'] = tpng
+                        else:
+                            if to_format == 'svg':
+                                raise ValueError(f'{fid}:{sid} 仅含生成位图，无法确定性导出为纯 SVG')
+                            last = sr['attempts'][-1]
+                            src_file = local_path(run.base, last.get('png_path') or last['review_preview_path'])
+                            tpng = tmp / f'{fid}-{sid}.png'
+                            shutil.copyfile(src_file, tpng)
+                            tile['png_path'] = tpng
+                        tiles.append(tile)
+                    else:
+                        reason = 'photo' if sr['state'] == 'skipped_photo' else 'failed'
+                        if fallback == 'original' and sr.get('source_sha256'):
+                            src_path = local_path(run.base, sdef.get('source_path') or fdef['source_path'])
+                            tiles.append({'subfigure_id': sid, 'png_path': src_path,
+                                          'label': sdef.get('label'), 'is_original_fallback': True})
+                        else:
+                            ph_label = sdef.get('placeholder_label') or sdef.get('label') or sid
+                            ph_text = f'{ph_label}（照片）：未重绘' if reason == 'photo' else f'{ph_label}：无法可靠重绘'
+                            tile = {'subfigure_id': sid, 'label': sdef.get('label'), 'is_original_fallback': False}
+                            if to_format in {'svg', 'both'}:
+                                ph_svg = tmp / f'{fid}-{sid}-ph.svg'
+                                render_placeholder_svg_tile(ph_text, ph_svg, font_path=font_path)
+                                tile['svg_path'] = ph_svg
+                            if to_format in {'png', 'both'}:
+                                ph_png = tmp / f'{fid}-{sid}-ph.png'
+                                render_placeholder_tile(ph_text, ph_png, font_path=font_path)
+                                tile['png_path'] = ph_png
+                            tiles.append(tile)
+                has_orig = any(t.get('is_original_fallback') for t in tiles)
+                can_svg = all(t.get('svg_path') for t in tiles) and not has_orig
+                if to_format == 'svg' and not can_svg:
+                    raise ValueError(f'图组 {fid} 含原图回退或非结构化子图，无法导出纯 SVG')
+                comp = compose_group_tiles(tiles, png_out, output_svg=svg_out if can_svg else None,
+                                           layout=fdef.get('layout'), font_path=font_path, outline_text=True)
+                if 'svg_sha256' in comp:
+                    row['svg_sha256'] = comp['svg_sha256']
+                if 'png_sha256' in comp:
+                    row['png_sha256'] = comp['png_sha256']
+            else:
+                drawing = fdef.get('drawing', {})
+                if 'scene' in drawing:
+                    res = render_figure(drawing['scene'], svg_out, png_out,
+                                        understanding=fdef.get('understanding'), font_path=font_path, outline_text=True)
+                    if 'svg_sha256' in res:
+                        row['svg_sha256'] = res['svg_sha256']
+                    if 'png_sha256' in res:
+                        row['png_sha256'] = res['png_sha256']
+                else:
+                    if to_format == 'svg':
+                        raise ValueError(f'{fid} 仅含生成位图，无法确定性导出为纯 SVG')
+                    last = record['attempts'][-1]
+                    src_file = local_path(run.base, last['png_path'])
+                    shutil.copyfile(src_file, png_out)
+                    row['png_sha256'] = sha256(png_out)
+            exported.append(row)
+    manifest = {'schema_version': 1, 'source_run_id': run.id, 'image_format': to_format,
+                'output_dir': str(output), 'figures': exported}
     write_new(output / 'manifest.json', manifest)
     return manifest
 
@@ -403,15 +517,17 @@ def finish_figures(run, state, result, ledger, attempt):
 
 def run_command(candidates, run_id, *, source, scope='main', preserve=(), include_handwriting=False,
                 image_mode=None, image_fallback=None, disallow_handwriting_fallback=False,
-                fmt='html', word_confirmed=False, font=None, output,
+                image_format='svg', fmt='html', word_confirmed=False, font=None, output,
                 output_mode='original', chemistry_format='native',
                 paste_target='axmath', blank_latex='underline', reuse_from=None,
                 visual_review=False, renderer=None, dpi=200, reuse_render_from=None):
+    from figure_drawing import normalize_image_format
     candidates = Path(candidates).resolve()
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise ValueError('run-id 只能包含字母、数字、下划线和连字符，长度 1–32')
     if fmt not in FORMATS:
         raise ValueError('format 只能为 html、docx 或 images')
+    image_format = normalize_image_format(image_format)
     if fmt == 'docx' and word_confirmed is not True:
         raise ValueError('生成 Word 前必须已得到用户确认，并传入 --word-confirmed')
     if fmt == 'docx' and Path(output).suffix.lower() != '.docx':
@@ -437,6 +553,7 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
     state = {'schema_version': 1, 'run_id': run_id, 'base': str(run.base),
              'options': {'scope': scope, 'preserve': sorted(set(preserve)),
                          'include_handwriting': include_handwriting, 'image_mode': image_mode,
+                         'image_format': image_format,
                          'image_fallback': image_fallback,
                          'disallow_handwriting_fallback': bool(disallow_handwriting_fallback),
                          'format': fmt, 'word_confirmed': word_confirmed is True, 'font': font,
@@ -482,7 +599,10 @@ def _run(run, state, candidates):
     ledger = generate(document, run.base, run.images(), mode=options['image_mode'], font_path=options['font'],
                       image_fallback=options.get('image_fallback'),
                       disallow_handwriting_fallback=options.get('disallow_handwriting_fallback', False),
-                      reuse_from=options.get('reuse_from'))
+                      reuse_from=options.get('reuse_from'),
+                      image_format=options.get('image_format', 'svg'),
+                      preview_dir=run.preview_dir(),
+                      enforce_key_facts=True)
     replace_atomic(run.inwork('attempt1.json'), ledger)
     if any(r['state'] in {'awaiting_validation', 'awaiting_composite_validation'} for r in ledger['records']):
         return awaiting(state, run, ledger, 1)
@@ -699,7 +819,10 @@ def _retry(run, state, source):
     ledger = generate(document, run.base, run.images(), mode=state['options']['image_mode'],
                       previous=previous, font_path=state['options']['font'],
                       image_fallback=state['options'].get('image_fallback'),
-                      disallow_handwriting_fallback=state['options'].get('disallow_handwriting_fallback', False))
+                      disallow_handwriting_fallback=state['options'].get('disallow_handwriting_fallback', False),
+                      image_format=state['options'].get('image_format', 'svg'),
+                      preview_dir=run.preview_dir(state.get('task_version', 1)),
+                      enforce_key_facts=True)
     created = []
     try:
         attempt_file = run.inwork(f'attempt{attempt}.json')
@@ -771,6 +894,7 @@ def repair_command(state_path, new_run_id, *, targets, drawings=None, fact_corre
             prev_ledger, new_run.base, new_run.images(),
             targets=targets, updated_drawings=loaded_drawings, updated_layouts=loaded_layouts,
             fact_correction=fact_correction, font_path=new_options.get('font'),
+            preview_dir=new_run.preview_dir(),
         )
         source = new_run.at('figure-source.json')
         write_new(source, ledger['document'])
@@ -868,7 +992,7 @@ def record_metrics(run, state, command, started):
                 if rows and not rows[-1].get('reused'):
                     attempts.update(f"{label}:{row['attempt']}" for row in rows if not row.get('reused'))
         data['render_attempts'] = sorted(attempts)
-    for key, names in (('figure_view_files', ('source', 'png')), ('figure_svgs', ('svg',))):
+    for key, names in (('figure_view_files', ('source', 'png', 'review_preview')), ('figure_svgs', ('svg',))):
         data[key] = sorted(set(data[key]) | {row[name] for row in state.get('view_files', [])
                                             for name in names if row.get(name)})
     if files.get('render_ledger') and 'visual_review' in state:
@@ -940,6 +1064,8 @@ def main():
     p.add_argument('--preserve', action='append', choices=sorted(CATEGORIES), default=[])
     p.add_argument('--include-handwriting', action='store_true')
     p.add_argument('--image-mode', choices=MODES)
+    p.add_argument('--image-format', choices=IMAGE_FORMATS, default='svg',
+                   help='Deliverable redraw format: svg (default), png, or both')
     p.add_argument('--image-fallback', choices=FALLBACKS,
                    help='redraw only: keep the original crop for failed figures and photos (original)')
     p.add_argument('--disallow-handwriting-fallback', action='store_true',
@@ -990,6 +1116,10 @@ def main():
     p.add_argument('directory')
     p = sub.add_parser('status')
     p.add_argument('--state', required=True)
+    p = sub.add_parser('export-format')
+    p.add_argument('--state', required=True)
+    p.add_argument('--to-format', choices=IMAGE_FORMATS, required=True)
+    p.add_argument('--output', required=True, help='New directory for supplemental exported SVG/PNG figures')
     args = parser.parse_args()
     try:
         if args.command == 'preflight':
@@ -999,7 +1129,7 @@ def main():
         if args.command == 'run':
             state = run_command(args.candidates, args.run_id, source=args.source, scope=args.scope, preserve=args.preserve,
                                 include_handwriting=args.include_handwriting, image_mode=args.image_mode,
-                                image_fallback=args.image_fallback,
+                                image_format=args.image_format, image_fallback=args.image_fallback,
                                 disallow_handwriting_fallback=args.disallow_handwriting_fallback,
                                 fmt=args.format, word_confirmed=args.word_confirmed, font=args.font,
                                 output=args.output, output_mode=args.output_mode,
@@ -1007,6 +1137,9 @@ def main():
                                 paste_target=args.paste_target, blank_latex=args.blank_latex, reuse_from=args.reuse_from,
                                 visual_review=True, renderer=args.renderer, dpi=args.dpi,
                                 reuse_render_from=args.reuse_render_from)
+        elif args.command == 'export-format':
+            print(json.dumps(export_format_command(args.state, args.to_format, args.output), ensure_ascii=False, indent=2))
+            return
         elif args.command == 'finalize':
             state = finalize_command(args.state, args.resolutions, args.output, visual_review=True)
         elif args.command == 'review':

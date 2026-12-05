@@ -363,8 +363,8 @@ class RedrawV11Tests(unittest.TestCase):
         self.assertEqual(bad_ledger['records'][0]['subfigures'][0]['state'], 'failed')
         self.assertIn('Technical diagrams require structured drawing', bad_ledger['records'][0]['subfigures'][0]['reason'])
 
-        # Valid hybrid group: subfigure review -> composite PNG (no fake combined SVG, preserves subfigure_svgs) -> group review
-        ledger = generate(doc, self.root, self.root / 'hyb_img', mode='redraw')
+        # In svg default mode, generative photo without scene falls back; with image_format='both', hybrid group succeeds.
+        ledger = generate(doc, self.root, self.root / 'hyb_img', mode='redraw', image_format='both')
         self.assertEqual(ledger['records'][0]['state'], 'awaiting_validation')
         tpl1 = review_template(ledger)
         self.assertEqual(len(tpl1['reviews']), 2)
@@ -415,7 +415,7 @@ class RedrawV11Tests(unittest.TestCase):
         _, l1_mid = complete(l1, _fill_reviews(review_template(l1)), self.root)
         _, l1_done = complete(l1_mid, _fill_reviews(review_template(l1_mid)), self.root)
         self.assertEqual(l1_done['status'], 'completed')
-        orig_jia_png = l1_done['records'][0]['subfigures'][0]['attempts'][-1]['png_path']
+        orig_jia_svg = l1_done['records'][0]['subfigures'][0]['attempts'][-1]['svg_path']
 
         # Local appearance repair: only target g1:yi
         l2 = prepare_repair(
@@ -423,9 +423,9 @@ class RedrawV11Tests(unittest.TestCase):
             targets=['g1:yi'], updated_drawings={'g1:yi': {'scene': sc_b_new}},
         )
         self.assertEqual(l2['task_version'], 2)
-        # Untouched jia was NOT regenerated (exact same PNG path & validated state)
+        # Untouched jia was NOT regenerated (exact same SVG path & validated state)
         self.assertEqual(l2['records'][0]['subfigures'][0]['state'], 'validated')
-        self.assertEqual(l2['records'][0]['subfigures'][0]['attempts'][-1]['png_path'], orig_jia_png)
+        self.assertEqual(l2['records'][0]['subfigures'][0]['attempts'][-1]['svg_path'], orig_jia_svg)
         # Only yi is awaiting_validation with fresh attempt 1
         tpl_rep = review_template(l2)
         self.assertEqual([r['subfigure_id'] for r in tpl_rep['reviews']], ['yi'])
@@ -555,10 +555,11 @@ class RedrawV11Tests(unittest.TestCase):
         rev2.write_text(json.dumps(_fill_reviews(tpl2), ensure_ascii=False), encoding='utf-8')
         done2 = review_command(Path(st2['base']) / 'img1-work' / 'img1.state.json', rev2)
         self.assertEqual(done2['status'], 'completed')
-        self.assertTrue((img_out / 'f1.png').is_file())
+        self.assertFalse((img_out / 'f1.png').exists())
         self.assertTrue((img_out / 'f1.svg').is_file())
         manifest = json.loads((img_out / 'manifest.json').read_text(encoding='utf-8'))
         self.assertEqual(len(manifest['figures']), 2)
+        self.assertIsNone(manifest['figures'][0]['png'])
 
         # 3. Pipeline repair subcommand on completed run
         sc_a2, _ = _simple_scene(rect_x=110, label_text='Fig1')

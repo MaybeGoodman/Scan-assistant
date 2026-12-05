@@ -1,5 +1,21 @@
 # 更新记录
 
+## 1.4.0
+
+- **纯矢量 SVG 默认链路与 `fonttools` 字形轮廓化（`figure_drawing.py`、`figure_workflow.py`、`pipeline.py`）**：
+  - 结构化教学重绘图默认 `--image-format svg`：交付目录（`<run>-images/`、HTML `figures/`、`--format images`）仅产出通过安全/结构校验的自包含 `.svg`，宿主看图所需的 PNG 统一放入内部非交付缓存 `<run>-work/review-previews/`；仅用户明确请求位图或双格式时输出 3x 超采样（边缘支持纯中性灰平滑抗锯齿）PNG 或双格式，并新增 `pipeline.py export-format --to-format {svg|png|both}` 确定性补充导出；`confirmation.py` 新增 `image_format_value()` 解析。
+  - 引入 `fonttools>=4.40,<5` 将交付 SVG 的所有可见文字按中英文混排分段定体规则转为精确 `<path>` 矢量轮廓（`outline_text=True` 默认；内部 `verified_labels` 语义同步入台账），彻底摆脱外部阅读器/Word 的缺字与字体回退，且支持纯 SVG 局部返修不变性校验 `verify_unchanged_svg_regions()`。
+- **Word 真矢量嵌入与升级审计（`export_docx.py`、`docx_audit.py`）**：
+  - `export_docx.py` 采用已验证的纯矢量 `.svg` OOXML 嵌入（`word/media/*.svg` + `<a:blip>` + `image/svg+xml` `[Content_Types].xml`），保持 `100 scene units = 1 inch` 等比例缩放，同时通过 `image_format` 分流守卫确保无 `image_format` 标记的历史 `1.3.0` 台账维持原有 PNG 嵌入零回归。
+  - `docx_audit.py` 扩展支持 `.svg` `<a:blip>` 与 `<asvg:svgBlip>` 安全校验、`viewBox` 宽高比核对及 `--against` SVG 哈希校验；学生版同步审计 `verified_labels` 防答案泄漏。
+- **物理高频组件与拓扑/读数/碰撞校验（`figure_components.py` `1.4.0`）**：
+  - 升级 `meter_dial`、`phys_meter`、`phys_battery`（双节竖置串联与三节蓄电池）、`phys_knife_switch`（断开间隙 `gap_box`）、`phys_lamp_holder`（气泡 `keepout_circles`）、`beaker`（尖嘴、`water_ticks`、双孔防蒸盖与水蒸气）、`alcohol_lamp`、`iron_stand`，新增 `templates`+`instance` 装置模板克隆与 `route="curve"` 实物平滑贝塞尔导线。
+  - 增强 `validate_terminal_connections()`、`validate_data_space()`（`< 0.5 * min_division` 读数容差与 wired terminal 量程核对）、`check_label_element_collisions()` 与关键事实门禁，并加入 `variants.py` 纯矢量变式冻结交付与 S01–S05 回归样卷（`samples/v1_4_redraw/`）。
+
+## 1.3.0
+
+- 支持局部返修（`pipeline.py repair`）、跨轮等价键复用（`--reuse-from`）、图组/子图两级流转、实物器材组件（`1.3.0`）及 Word 整页视觉渲染复核（`docx_render_review.py`）与 `replay_1_3.py` 固定基准回归。
+
 ## 1.2.0（候选）
 
 聊天／Markdown 输出的方程式默认可直接整段粘贴到 Word 并由 AxMath 转为公式，不改变 JSON 结构、HTML 输出与 Word 排版。

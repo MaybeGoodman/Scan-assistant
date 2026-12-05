@@ -70,7 +70,7 @@ figure_type 可用：geometry、coordinates、function、motion、force、circui
 
 每个图元有唯一 id；主体图元的 object_id 对应 understanding.objects。线型可用 stroke_width、dash 和 arrow（none／start／end／both）；填充只能 none／black／white。禁止 arbitrary SVG、脚本、非等比例 transform、颜色、渐变和艺术纹理。
 
-- canvas 宽高为 50–1200，默认 PNG 等比例放大 3 倍、300 dpi（画布过小时自动提高到最多 4 倍，以满足 PNG 不小于 200×150 像素；dpi 随倍数调整，物理尺寸不变），白底黑线；线宽至少 0.5 场景单位。单主体优先 400×300，内容不适合则调整画布；多主体横向或纵向布局依含义选择，不通过拉伸满足比例。
+- canvas 宽高为 50–1200，白底黑线；线宽至少 0.5 场景单位。默认交付自包含纯矢量 SVG（`--image-format svg`，`outline_text=True` 通过 `fonttools` 将最终可见文字转为 `<path>` 轮廓，不依赖系统字体环境，内部仍保留 `verified_labels` 供审计）；显式请求 PNG 或 `both` 时，采用 3 倍超采样（`300 dpi`）生成边缘带中性灰平滑抗锯齿（严格 `R==G==B`）的高清 PNG（画布过小时按比例放大至至少 200×150 像素）。单主体优先 400×300，内容不适合则调整画布；多主体横向或纵向布局依含义选择，不通过拉伸满足比例。
 - labels 每项用 id、target 及 text／runs；对应 label 图元用 label_id 和相同 object_id。上下标用 `{"text":"R"}`、`{"text":"1","script":"sub"}`，上标为 sup，不转成可能歧义的 R1。图内化学标注按真实视觉排版，独立和正文化学仍沿用 LaTeX 源码规则。
 - 标注字体（自 1.1.0，需求 25.1）：脚本用随包 STIX Two Text 衬线字体渲染，默认按教材惯例自动定体——纯字母的物理量符号、点名、线段名（R、P、AB、θ）斜体，数字、单位、含数字的文字、`+`、cm／sin 等多字母单位或函数名正体，中文用系统中文字体；化学式按 IUPAC 元素符号模式（Na、Cl、Fe、CO₂、H₂O、Ca(OH)₂）自动正体，而 `v₀t`、`R₁+R₂`、`AB₁` 等数学物理量保持斜体，O₂ 之类单字母化学式须显式标注。显式写法：图元或 run 加 `"style":"italic"` 或 `"upright"`（`{"text":"N","style":"upright"}` 表示单位牛）。style 只影响排版，不参与与 understanding.labels 的内容比对。字号比例与基线由脚本固定（下标 70%、下沉 25%，上标上抬 40%），不要手动缩小 run。
 - understanding 是生成前的原图结构，不得为了让候选通过而修改。scene.structure 与其一致；objects、connections、labels、arrows 必须对应原图。
@@ -80,7 +80,7 @@ figure_type 可用：geometry、coordinates、function、motion、force、circui
   - 组件：`{"id":"L1","kind":"component","type":"lamp","object_id":"L1","at":[x,y],"orientation":"h","size":1,"params":{}}`。`at` 为组件中心（axes 为坐标原点），`size` 0.5–3。电路元件画法自 1.1.0 起按需求 19.1 的教材风格固定（电池长细正极／短粗负极、滑片实心向下箭头、空心转轴开关、正体电表字母、统一线宽），不得为模仿原图改用手写图元重画这些元件；滑动变阻器滑片端子 `p` 在电阻体上方 24 个单位，开关 `a` 端子在空心圆外侧。可用类型及参数用 `figure_components.py list` 查看：lamp、resistor、rheostat(slider)、battery(cells, positive, mark_positive)、switch(state, blade_side)、switch_spdt(to)、ammeter/voltmeter(subscript)、motor、meter_dial(ranges, major_ticks, minor_ticks, needle, needle_range, unit, terminals)、beaker(liquid)、test_tube(liquid, angle)、flask(liquid, stopper)、alcohol_lamp(lit)、iron_stand(clamp_y, ring_y)、thermometer(min, max, major, value, labels)、asbestos_net、axes(length, x_label, y_label, origin_label, x_ticks, y_ticks)。
   - 方向：电路元件可用 h、h-flip、v、v-flip；实验器材只能 h、h-flip；meter_dial 和 axes 只能 h，避免刻度或坐标反向。
   - understanding 中对应对象的 `kind` 若为组件类型，必须与 `type` 一致；对象可写 `params`（如 `{"state":"open"}`、`{"needle":1.6}`），与组件同名参数不一致时直接报错，用于自动核对开关状态、电源极性和读数。
-  - 导线：`{"id":"w1","kind":"wire","from":"B1.b","to":"S1.a","route":"hv","via":[[x,y]]}`，端点可为“组件.端子”、节点 id 或 `[x,y]`；route 为 direct／hv／vh／manual。两端都是带 object_id 的组件或节点时自动生成 connection，否则必须写 connection。节点：`{"id":"j1","kind":"junction","at":[x,y],"object_id":"j1"}`。连接电路元件或节点的导线（含另一端为裸坐标点时）默认用元件线宽 1.0，节点默认半径 2；连接实验器材的导线仍为 1.5。电路导线只走横平竖直，via 点应与端子同行或同列，避免斜线。
+  - 导线：`{"id":"w1","kind":"wire","from":"B1.b","to":"S1.a","route":"hv","via":[[x,y]]}`，端点可为“组件.端子”、节点 id 或 `[x,y]`；route 为 direct／hv／vh／manual／curve。两端都是带 object_id 的组件或节点时自动生成 connection，否则必须写 connection。节点：`{"id":"j1","kind":"junction","at":[x,y],"object_id":"j1"}`。电路符号元件导线只走正交直角段（0°/90°），线宽 1.0，禁止 `curve`；实物器材接线图优先 `route:"curve"`（平滑贝塞尔导线，线宽 1.5），自动校验共端分叉角度（12°）、非节点交叉、断开开关断口与灯泡玻璃泡禁区及无关端子误触。
   - 展开产生的子图元 id 为 `<组件id>/<部件>`，手写元素 id 不得含 `/`。组件内部固定文字（电表字母、表盘数字、坐标轴名称）和内部箭头带 `symbol:true`，不登记在 understanding.labels／arrows 中；题目自身的标注（L₁、S、甲、乙等）仍按 label 登记。
   - 画布自适配：scene 写 `"width":"auto","height":"auto","fit":{"margin":12}`，按内容外框平移并确定画布；写数值时视为上限，超出时报错并给出外框尺寸。
   - 预览：`python -X utf8 <skill-dir>/scripts/figure_components.py preview scene.json --output-dir work/preview` 只用于自查，产物不得作为复核输入。
@@ -102,18 +102,18 @@ python -X utf8 <skill-dir>/scripts/figure_workflow.py plan source.json --text-ou
 先用 text-reviewed.json 输出已完成的正文、公式和表格。依据 plan 结果执行一次确认；没有有效图不询问。已提前授权可传 `--image-mode redraw`；明确不要图片传 ignore；明确原图传 preserve。
 
 ```text
-python -X utf8 <skill-dir>/scripts/figure_workflow.py generate source.json --image-mode redraw [--image-fallback original] --output-dir images --ledger work/attempt1.json
+python -X utf8 <skill-dir>/scripts/figure_workflow.py generate source.json --image-mode redraw [--image-format svg|png|both] [--image-fallback original] --output-dir images --ledger work/attempt1.json
 ```
 
-记录 detected、classified、understood、redrawable、generated、validated、needs_retry、failed 等状态。结构化生成同时得到 SVG 和 PNG，生成式得到 PNG。生成成功只表示 awaiting_validation，不等于可交付。首次（attempt 1）结构化绘图因越界、结构校验等渲染失败时，进入 `needs_retry`（附 `render_errors`），允许修正一次 `drawing`；前提不满足（`critical_uncertainty:true`、`redrawable:false` 或技术图误用 `generated_png`）或第 2 次仍失败则直接记为 `failed`。
+记录 detected、classified、understood、redrawable、generated、validated、needs_retry、failed 等状态。默认 `image_format='svg'`：交付目录仅写自包含纯矢量 `.svg`（不留隐式 PNG），内部审阅预览图存放在 `-work/review-previews/` 供 `host_vision` 对照；仅显式 `png` 或 `both` 时写 `.png`。非技术插图在 `svg` 默认模式下无结构化 `scene` 时直接走回退策略（占位或授权原图）而不暗中交付位图。首次（attempt 1）结构化绘图因越界、结构校验、碰撞或读数容差失败时，进入 `needs_retry`，允许修正一次 `drawing`。
 
 ## 真实原图对照与有限重试
 
 优先使用 `pipeline.py review`／`retry`；以下为单独调用方式。`generate` 可加 `--review-template <文件>` 输出已预填哈希的复核模板（流水线自动生成）。模板中所有判断为 null，必须逐项看图后填写；未填写或照抄的复核会被拒绝。`view_files` 只指示要查看的文件，不代表已经查看。
 
-宿主必须查看原图区域、原图结构理解、实际生成 PNG，并检查 SVG 的结构／标注。逐项比较主体数量、连接、标注及上下标、箭头、相对位置、几何、坐标、黑白、遗漏、无关元素和科学含义。不可仅复制源理解或信任生成模型自述。
+宿主必须查看原图区域、原图结构理解，对照真实候选预览图（`view_files.review_preview` 或 `view_files.png`）并核对交付 SVG。逐项比较主体数量、连接、标注及上下标、箭头、相对位置、几何、坐标、黑白、遗漏、无关元素和科学含义。不可仅复制源理解或信任生成模型自述。
 
-在 reviews.json 中保存 `reviews` 数组，每项含 figure_id、attempt、source_sha256、png_sha256（有 SVG 还含 svg_sha256）、reviewed_by:"host_vision"、status、notes 数组和 checks。哈希取生成 ledger 的对应文件记录并核对实际文件，不能填任意值。
+在 reviews.json 中保存 `reviews` 数组，每项含 `figure_id`、`attempt`、`source_sha256`、`reviewed_by:"host_vision"`、`status`、`notes`、`checks` 及本次格式对应的证据哈希（默认 `svg` 模式填 `svg_sha256` 与 `review_preview_sha256`；显式 `png`/`both` 模式按模板填 `png_sha256` 及 `svg_sha256`）。哈希取生成 ledger 的对应文件记录并核对实际文件，不能填任意值。
 
 checks 必须逐项给出真实布尔判断：subject_count、connections、labels、arrow_directions、relative_positions、geometry、coordinates、black_white、completeness、no_unrelated_elements、scientific_meaning。某项不适用且不会引起错误时可为 true，notes 说明理由。
 
@@ -136,7 +136,7 @@ python -X utf8 <skill-dir>/scripts/figure_workflow.py generate source.json --ima
 
 ## 最终输出
 
-完成后的 figures-reviewed.json 可交给原 export_page.py／export_docx.py；未完成 figure_task 会被导出器拒绝。文件模式 HTML 内嵌 PNG，Markdown 原位引用 SVG（无 SVG 时 PNG），figures/ 同时携带兼容位图和矢量；聊天展示用宿主真实附件或绝对路径。Word 嵌入等比例 PNG，重绘图居中且不超过正文区域，保持原有题干／选项分页关联。
+完成后的 figures-reviewed.json 可交给原 export_page.py／export_docx.py；未完成 figure_task 会被导出器拒绝。文件模式 HTML／Markdown 默认引用并复制自包含 `.svg`（`both` 模式同时附带 `.png`）。Word 默认采用真矢量 `.svg` OOXML 嵌入（`word/media/*.svg`，不生成冗余 PNG），居中且保持原有比例及分页关联，同时兼容未带 `image_format` 的历史 1.3.0 PNG 台账。
 
 Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确要 Word 不再询问；图片选择“是”不授权 Word。SVG 仍为可编辑矢量文件，Word 嵌入 PNG 不宣称为 Word 原生绘图对象。内部 ledger、源码理解、哈希及失败报告不混入学生正文，只有实际无法重绘位置需简短说明。
 
@@ -171,14 +171,12 @@ Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确�
 
 ### 实物器材组件与三项专项校验
 
-`figure_components.py`（模板版本 `1.3.0`）新增初中物理高频实物器材与数据空间绘图能力：
+`figure_components.py`（模板版本 `1.4.0`）提供初中物理高频实物器材、模板克隆与数据空间绘图能力：
 
-- **实物电学组件**：`phys_meter`（指针式 A/V 表，未给 `ranges` 时不编造量程数字）、`phys_knife_switch`（闸刀开关，底座轮廓不横跨端子）、`phys_rheostat`（滑动变阻器，含瓷筒绕线、滑杆、滑片 P、A/B/C/D 端子）、`phys_rotary_rheostat`（旋钮式变阻器，A/C 接电阻丝两端、B 接滑片轴心，暴露 `knob`/`wiper`/`wire` 引线锚点）、`phys_lamp_holder`（小灯座）、`phys_battery`（圆柱干电池/电池盒，串联极性可追踪）、`phys_resistor`（实验用电阻件）、`binding_post`（独立接线柱）。
-- **实验与量值组件**：`clinical_thermometer`（35–42 ℃ 体温计，0.1 ℃ 分度，数据空间精确液柱，不印答案）；`alcohol_lamp` 新增可选 `liquid`/`inner_flame`/`base`；`iron_stand` 新增可选 `clamp2_y`；`axes` 新增 `x_range`/`y_range`/`x_major`/`y_major`/`x_minor`/`y_minor`/`grid` 数据空间映射，配合 `kind:"data_curve"` 按数据坐标直接生成精确折线。
-- **三项机器专项校验**（在 `expand_scene` 展开并平移画布后针对真实图元几何执行）：
-  1. `understanding.terminal_connections`：逐端子校验每根导线的实际起止坐标是否到达目标锚点，拦截接错邻端、悬空虚接、额外跨接及误触无关端子；区分同端共接与跨线无连接。
-  2. `understanding.data_space`：校验 `key_points`（曲线经过精确数据点）、`coincident_segments`（如沸腾平台重合段）及 `readings`（体温计/温度计实际渲染液柱端点与电表实际指针角度）。
-  3. `understanding.state_checks`：校验 `relative_position`（如棒在气球左侧且保留最小间隙 `min_gap`）及 `monotonic_radius`（如沸腾气泡上升变大/变小）。
+- **实物电学组件（1.4.0 精修）**：`meter_dial`（双量程内外圈、第 5 格半主刻度、中央正体单位、双圆接线柱与引线柱标注）、`phys_meter`（默认 `show_scale_numbers=False` 清爽刻度表头）、`phys_knife_switch`（扁平绝缘底座与断开触点间隙 `gap_box`）、`phys_lamp_holder`（带 `keepout_circles` 防撞保护）、`phys_battery`（支持 `arrangement="vertical_parallel"` 双节竖置串联与 `style="accumulator"` 三节蓄电池）、`phys_rheostat`、`phys_rotary_rheostat`、`phys_resistor`、`binding_post`。
+- **实验器材与模板克隆**：`beaker` 新增 `spout`（左尖嘴）、`water_ticks`（水纹虚线）与 `lid`（双孔硬纸板盖与 `steam` 水蒸气）；`alcohol_lamp` 新增 `fuel` 侧标锚点；`iron_stand` 新增 `ring_rx`、`shelf_y`、`hanger`；场景支持 `templates` + `kind:"instance"`（同组实验装置一键克隆复用）。
+- **严格校验与防碰撞**：`meter_dial`／`phys_meter` 强制读数容差 `< 0.5 * min_division` 并核对 `wired_terminals` 与当前读数量程一致；`check_print_readability()` 同步检查标注-图元几何碰撞；`enforce_key_facts=True` 在新任务生成期校验电路连接、仪表读数与坐标关键点事实完整性。
+- **局部返修矢量不变性**：`svg` 模式下局部返修除内部预览像素比对外，执行 `verify_unchanged_svg_regions()` 校验未修改子图 `<g data-subfigure-id>` 几何与尺寸一致。
 
 ### 交付后局部返修与打印可读性
 

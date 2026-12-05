@@ -6,6 +6,12 @@ from pathlib import Path
 from docx import Document
 from docx.shared import Cm, Pt
 from docx.oxml.ns import qn
+from docx.document import Document as _DocxClass
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.packuri import PackURI
+from docx.opc.part import Part
+from docx.oxml.shape import CT_Inline
+from docx.shape import InlineShape
 from PIL import Image
 from _common import CHEMISTRY_FORMATS, read_json
 from export_page import figure_assets, table_html
@@ -54,6 +60,42 @@ def apply_layout(paragraph, settings):
     for key, value in settings.items():
         setattr(paragraph.paragraph_format, key, value)
     paragraph.paragraph_format.widow_control = True
+
+
+def _svg_dimensions_and_safe(svg_path):
+    from figure_drawing import safe_svg_bytes
+    raw = Path(svg_path).read_bytes()
+    root = safe_svg_bytes(raw)
+    vb = root.get('viewBox')
+    if vb:
+        parts_vb = [float(v) for v in vb.split()]
+        if len(parts_vb) == 4 and parts_vb[2] > 0 and parts_vb[3] > 0:
+            return parts_vb[2], parts_vb[3], raw
+    return float(root.attrib['width']), float(root.attrib['height']), raw
+
+
+def _next_media_svg_uri(document):
+    existing = {str(p.partname) for p in document.part.package.iter_parts()}
+    index = 1
+    while f'/word/media/image{index}.svg' in existing or f'/word/media/image{index}.png' in existing:
+        index += 1
+    return PackURI(f'/word/media/image{index}.svg'), f'image{index}.svg'
+
+
+def _add_svg_picture(document, svg_path, max_width, max_height, *, target_width_mm=None):
+    svg_w, svg_h, raw = _svg_dimensions_and_safe(svg_path)
+    natural_width = Cm(float(target_width_mm) / 10.0) if target_width_mm else Cm(svg_w / 100.0 * 2.54)
+    display_width = min(int(max_width), int(max_height * svg_w / svg_h), int(natural_width))
+    display_height = max(1, int(round(display_width * svg_h / svg_w)))
+    part = document.part
+    uri, filename = _next_media_svg_uri(document)
+    svg_part = Part(uri, 'image/svg+xml', raw, part.package)
+    rid = part.relate_to(svg_part, RT.IMAGE)
+    inline = CT_Inline.new_pic_inline(part.next_id, rid, filename, display_width, display_height)
+    paragraph = document.add_paragraph()
+    run = paragraph.add_run()
+    run._r.add_drawing(inline)
+    return InlineShape(inline), paragraph
 
 
 def add_expression(paragraph, expression, records, location, *, display=False, source_location=None,
@@ -196,17 +238,30 @@ def export_docx(source, output, *, word_confirmed=False, report_path=None, outpu
                 add_content(cell.paragraphs[0], item, records, f'{location}.cells[{cell_index}]',
                             block.get('source'), chemistry_format=chemistry_format)
         elif kind == 'image':
-            image, _ = figure_assets(base, block)
-            with Image.open(image) as pixels:
-                pixels.load()
-                width, height = pixels.size
-                dpi = pixels.info.get('dpi', (96, 96))[0]
-            # Honour the PNG's own resolution (300 dpi redraws would otherwise be
-            # sized as 96 dpi and overflow); missing or implausible values fall back to 96.
-            dpi = float(dpi) if isinstance(dpi, (int, float)) and 72 <= dpi <= 1200 else 96.0
-            display_width = min(max_width, int(max_height * width / height), int(Cm(width / dpi * 2.54)))
-            shape = document.add_picture(str(image), width=display_width)
-            paragraph = document.paragraphs[-1]
+            image, svg = figure_assets(base, block)
+            fig_proc_fmt = (loaded.get('figure_processing') or {}).get('image_format')
+            redraw_fmt = (block.get('redraw') or {}).get('image_format')
+            use_svg = (svg is not None) and (
+                str(block.get('path', '')).lower().endswith('.svg')
+                or redraw_fmt in {'svg', 'both'}
+                or fig_proc_fmt in {'svg', 'both'}
+            )
+            if use_svg:
+                shape, paragraph = _add_svg_picture(
+                    document, svg, max_width, max_height,
+                    target_width_mm=(block.get('redraw') or {}).get('target_width_mm') or block.get('target_width_mm'),
+                )
+            else:
+                with Image.open(image) as pixels:
+                    pixels.load()
+                    width, height = pixels.size
+                    dpi = pixels.info.get('dpi', (96, 96))[0]
+                # Honour the PNG's own resolution (300 dpi redraws would otherwise be
+                # sized as 96 dpi and overflow); missing or implausible values fall back to 96.
+                dpi = float(dpi) if isinstance(dpi, (int, float)) and 72 <= dpi <= 1200 else 96.0
+                display_width = min(max_width, int(max_height * width / height), int(Cm(width / dpi * 2.54)))
+                shape = document.add_picture(str(image), width=display_width)
+                paragraph = document.paragraphs[-1]
             if 'redraw' in block:
                 from docx.enum.text import WD_ALIGN_PARAGRAPH
                 paragraph.alignment=WD_ALIGN_PARAGRAPH.CENTER
@@ -248,9 +303,24 @@ def export_docx(source, output, *, word_confirmed=False, report_path=None, outpu
             created.append(output)
             document.save(stream)
         if output_mode == 'student':
-            from docx_audit import audit
+            from docx_audit import ANSWER_LABEL, audit
+            from questions import glyphs
+            leak_forbidden = student_leak_strings(projected, removed) + list(forbidden)
             # Caller-supplied strings are used as given; only removed answer material is split.
-            result = audit(output, student_leak_strings(projected, removed) + list(forbidden))
+            result = audit(output, leak_forbidden)
+            # Outlined SVG labels have no Word XML text runs, so audit verified_labels too.
+            for block in projected.get('blocks', []):
+                labels = (block.get('redraw') or {}).get('verified_labels') or []
+                if labels:
+                    joined_labels = glyphs('\n'.join(labels))
+                    for value in leak_forbidden:
+                        if glyphs(value) and glyphs(value) in joined_labels:
+                            result['ok'] = False
+                            result['problems'].append(f'插图矢量标注包含应移除答案内容：{value[:24]}')
+                    for lbl in labels:
+                        if ANSWER_LABEL.match(lbl):
+                            result['ok'] = False
+                            result['problems'].append(f'插图矢量标注含疑似答案标签：{lbl[:24]}')
             if not result['ok']:
                 raise ValueError('学生版泄漏检查未通过：' + '；'.join(result['problems']))
     except Exception:

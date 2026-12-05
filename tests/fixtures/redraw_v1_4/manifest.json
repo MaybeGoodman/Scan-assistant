@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "version": "1.4.0",
+  "source_pdf": {
+    "filename": "测试-1.pdf",
+    "sha256": "86facb512be730b2f3dee56d52d372fae4f945d57511eeba7a96ce19e0f576c3"
+  },
+  "fixtures": [
+    {
+      "id": "S01",
+      "question": "P6 第20题",
+      "source_page": 6,
+      "crop_names": ["f20-source.png", "source-f8.png"],
+      "crop_sha256": {
+        "f20-source.png": "0ff22a42a7e47fe03c56e7dc8578c5c9b89e6b5465568bf5ce01e7f917f9677e",
+        "source-f8.png": "931978b5f5216e73daf45e37f06e7c7b00f9fd78a7ad0ace0dfc6190a6c8bf13"
+      },
+      "summary": "五根编号导线的双灯故意短路实物电路图（含1-5号标签及闭合开关电源短路拓扑）",
+      "terminal_connections": [
+        ["B.pos", "S.a"],
+        ["S.b", "L2.c"],
+        ["L2.c", "L1.a"],
+        ["L1.b", "L2.d"],
+        ["B.neg", "L1.a"]
+      ],
+      "required_labels": ["a", "b", "c", "d", "1", "2", "3", "4", "5"]
+    },
+    {
+      "id": "S02",
+      "question": "P6 第21(2)题",
+      "source_page": 6,
+      "crop_names": ["f21b-source.png", "source-f10.png"],
+      "crop_sha256": {
+        "f21b-source.png": "a4b057e8a6c9b460b6f3e333820db69727dcc55432554db25d77450145c89126",
+        "source-f10.png": "9bcfe0214d4ade69cf435e7ece2f6f867922a385a89b441d5495b680d0f06a8f"
+      },
+      "summary": "三节蓄电池、双断开闸刀开关S1/S2与L1/L2实物电路图（及整卷去手写乙空白作图框）",
+      "terminal_connections": [
+        ["B.pos", "L1.a"],
+        ["L1.a", "L2.a"],
+        ["B.neg", "S1.a"],
+        ["L1.b", "S1.b"],
+        ["S1.b", "S2.a"],
+        ["S2.b", "L2.b"]
+      ],
+      "required_labels": ["+", "-", "L₁", "L₂", "S₁", "S₂", "乙"]
+    },
+    {
+      "id": "S03",
+      "question": "P8 第24题图1",
+      "source_page": 8,
+      "crop_names": ["f24a-source.png", "source-f12.png"],
+      "crop_sha256": {
+        "f24a-source.png": "a39d49abd2cbb12da8e024b242dd4aaa1544fef8f5af10da71ea38ebdd8c4eb6",
+        "source-f12.png": "17e290e40e17d350776895a211a47342c4e5bea2d406f81c3b9fdced8b38dc20"
+      },
+      "summary": "水沸腾实验加热装置与气泡对比三子图（严禁虚构乙，仅甲/丙/丁 + 图1）",
+      "subfigures": ["jia", "bing", "ding"],
+      "required_labels": ["甲", "丙", "丁", "图1"]
+    },
+    {
+      "id": "S04",
+      "question": "P9 第26题",
+      "source_page": 9,
+      "crop_names": ["f26-source.png", "source-f15.png"],
+      "crop_sha256": {
+        "f26-source.png": "f04d8c9e3514bb8fa6d0b4eae308e85182bca9fc9509c6c8b1db9872c53dfc2e",
+        "source-f15.png": "e683df1f9fe02d29013ff8e12ea2757ec4d6c42d7d9e8932ec6c8c735bf647ae"
+      },
+      "summary": "不同液体与燃料吸热对比四子图（甲/乙/丙模板克隆 + 丁升温图像）",
+      "subfigures": ["jia", "yi", "bing", "ding"],
+      "required_labels": ["甲", "乙", "丙", "丁", "温度计", "液体a", "液体b", "燃料1", "燃料2", "时间/min", "温度/℃"],
+      "expected_data_points": {
+        "line_a": [[0, 10], [6, 60]],
+        "line_b": [[0, 30], [6, 60]]
+      }
+    },
+    {
+      "id": "S05",
+      "question": "P10 第27题",
+      "source_page": 10,
+      "crop_names": ["f27-source.png", "source-f16.png"],
+      "crop_sha256": {
+        "f27-source.png": "bde6f2c2a13b2742d08699a171f4b92a7decb2bb2d586feb2232cccea72c0fa4",
+        "source-f16.png": "e1426d64f26bc4237f28f481d994aa692c7824e114cf8b602ce654cf598c1e0e"
+      },
+      "summary": "并联符号电路（甲）、0.24 A双量程电流表盘（乙）与待改接实物图（丙）",
+      "subfigures": ["jia", "yi", "bing"],
+      "meter_dial_value": 0.24,
+      "meter_dial_min_division": 0.02,
+      "terminal_connections": [
+        ["B.neg", "S.a"],
+        ["S.b", "L1.a"],
+        ["S.b", "L2.a"],
+        ["L1.b", "A.-"],
+        ["L2.b", "A.0.6"],
+        ["B.pos", "A.0.6"]
+      ],
+      "required_labels": ["甲", "乙", "丙", "A", "B", "C", "L₁", "L₂", "S", "a", "b", "c"]
+    }
+  ]
+}

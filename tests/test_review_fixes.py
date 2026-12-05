@@ -132,6 +132,14 @@ class FigureSizingTests(unittest.TestCase):
         # 400 scene units at 100 units/inch = 4 inches, not the full text width.
         self.assertAlmostEqual(shape.width / Cm(1), 4 * 2.54, delta=0.05)
         self.assertAlmostEqual(shape.width / shape.height, 4 / 3, places=4)
+        # Explicit PNG mode honours 300 dpi sizing identically.
+        ledger_png = generate(doc, self.root, self.root / 'images_png', mode='redraw', image_format='png')
+        res_png, _ = complete(ledger_png, reviews(ledger_png), self.root)
+        path_png = self.root / 'reviewed_png.json'
+        path_png.write_text(json.dumps(res_png), encoding='utf-8')
+        shape_png = Document(export_docx(path_png, self.root / 'out_png.docx', word_confirmed=True)).inline_shapes[0]
+        self.assertAlmostEqual(shape_png.width / Cm(1), 4 * 2.54, delta=0.05)
+        self.assertAlmostEqual(shape_png.width / shape_png.height, 4 / 3, places=4)
 
     def test_png_without_dpi_keeps_96_dpi_sizing(self):
         Image.new('RGB', (480, 240), 'white').save(self.root / 'plain.png')

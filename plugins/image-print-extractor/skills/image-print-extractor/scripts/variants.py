@@ -225,7 +225,7 @@ def figure_review_problem(entry, asset):
     checks = entry.get('checks')
     if not isinstance(checks, dict) or set(checks) != set(FIGURE_CHECKS) or any(v is not True for v in checks.values()):
         return f'视觉复核 checks 必须逐项为 true：{sorted(FIGURE_CHECKS)}'
-    if entry.get('sha256') != asset['sha256']:
+    if 'sha256' in asset and entry.get('sha256') != asset['sha256']:
         return '视觉复核记录的 sha256 与实际 PNG 不一致（复核后图件被修改，或复核的不是这张图）'
     if 'svg_sha256' in asset and entry.get('svg_sha256') != asset['svg_sha256']:
         return '视觉复核记录的 svg_sha256 与实际 SVG 不一致'
@@ -317,14 +317,17 @@ def verify(candidate, target, ledger, siblings):
         try:
             from export_page import figure_assets
             path, svg = figure_assets(base, image)
-            from figure_drawing import check_black_white
-            check_black_white(path)
+            if path is not None:
+                from figure_drawing import check_black_white
+                check_black_white(path)
         except (ValueError, OSError, KeyError) as exc:
             failures.append(f'插图 {image.get("id")} 不可用：{exc}')
             continue
-        asset = {'id': image.get('id'), 'path': image['path'], 'sha256': sha256(path)}
+        asset = {'id': image.get('id'), 'path': image['path']}
+        if path is not None:
+            asset['sha256'] = sha256(path)
         if svg is not None:
-            asset.update(svg_path=image['svg_path'], svg_sha256=sha256(svg))
+            asset.update(svg_path=image.get('svg_path') or image['path'], svg_sha256=sha256(svg))
         assets.append(asset)
         matching = [r for r in figure_reviews if r.get('id') == image.get('id')]
         problem = figure_review_problem(matching[0] if len(matching) == 1 else None, asset)
@@ -421,18 +424,21 @@ def submit(ledger_file, candidate_file):
     if status_value != 'failed':
         for asset in record.get('assets', []):
             # Freeze the exact verified bytes; delivery uses these copies, never the editable originals.
-            for key, suffix in (('path', '.png'), ('svg_path', '.svg')):
-                if key not in asset:
-                    continue
+            pairs = []
+            if 'sha256' in asset:
+                pairs.append(('path', 'frozen', '.png', 'sha256'))
+            if 'svg_sha256' in asset:
+                pairs.append(('svg_path', 'svg_frozen', '.svg', 'svg_sha256'))
+            for key, frozen_key, suffix, digest_key in pairs:
                 frozen = frozen_dir / f'{asset["id"]}{suffix}'
                 frozen.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(base / asset[key], frozen)
-                want = asset['sha256' if key == 'path' else 'svg_sha256']
+                want = asset[digest_key]
                 if sha256(frozen) != want:
                     shutil.rmtree(frozen_dir, ignore_errors=True)
                     stored.unlink()
                     raise ValueError(f'插图 {asset["id"]} 在验证期间被修改，请重新提交')
-                asset['frozen' if key == 'path' else 'svg_frozen'] = frozen.relative_to(base).as_posix()
+                asset[frozen_key] = frozen.relative_to(base).as_posix()
     entry = {'candidate_id': candidate_id, 'question_id': target['question_id'], 'slot': slot, 'attempt': attempt,
              'file': stored.relative_to(path.parent).as_posix(), 'sha256': sha256(stored), 'status': status_value,
              'checks': results, 'failures': failures, **record,
@@ -487,9 +493,13 @@ def status(ledger_file):
 def frozen_figure(base, entry, asset):
     """Paths of the frozen, verified copy of one figure; refuses any changed or unbound file (F02)."""
     name = entry['candidate_id']
-    if not asset or 'frozen' not in asset:
+    if not asset or ('frozen' not in asset and 'svg_frozen' not in asset):
         raise ValueError(f'候选 {name} 的插图没有在提交时冻结并绑定哈希（可能来自旧台账），请用新的 run-id 重新生成')
-    pairs = [('frozen', 'path', 'sha256')] + ([('svg_frozen', 'svg_path', 'svg_sha256')] if 'svg_frozen' in asset else [])
+    pairs = []
+    if 'frozen' in asset:
+        pairs.append(('frozen', 'path', 'sha256'))
+    if 'svg_frozen' in asset:
+        pairs.append(('svg_frozen', 'svg_path', 'svg_sha256'))
     for frozen, original, digest in pairs:
         if sha256(base / asset[frozen]) != asset[digest]:
             raise ValueError(f'候选 {name} 的插图 {asset["id"]} 冻结副本在验证后被修改，不能交付')
@@ -497,7 +507,10 @@ def frozen_figure(base, entry, asset):
         if not current.is_file() or sha256(current) != asset[digest]:
             raise ValueError(f'候选 {name} 的插图 {asset["id"]}（{asset[original]}）在验证后被修改或删除，'
                              '原验证失效，不能交付；请修正后重新提交该变式')
-    return {'path': asset['frozen'], **({'svg_path': asset['svg_frozen']} if 'svg_frozen' in asset else {})}
+    out = {'path': asset.get('frozen') or asset['svg_frozen']}
+    if 'svg_frozen' in asset:
+        out['svg_path'] = asset['svg_frozen']
+    return out
 
 
 def deliver(ledger_file, fmt, output_dir, *, word_confirmed=False,

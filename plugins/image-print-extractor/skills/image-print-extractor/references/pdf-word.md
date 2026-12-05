@@ -59,7 +59,7 @@ block id 使用 `p<页码>-<序号>`，如 `p3-1`，合并时 id 冲突会报错
 
 ## 生成实际 Word
 
-先把已复核、已去干扰的结果整理为 [富内容输出](rich-output.md) 中的 `blocks` JSON；含表达式时同时按 [表达式接口](formulas.md) 分类为数学或化学，使用 `runs` 或独立表达式块。合并跨页续句在此阶段完成，导出器不自动猜测或删字。每个 `text` 块对应一个段落；其内换行保留为段内换行。表格用完整单元格及合并跨度。图片按开始前确认的 `image_mode` 依 [图片重绘](figure-redraw.md) 处理（仅当预扫描未发现而正式处理中发现有效图时补问一次），并在对应原位置放入经校验的重绘 PNG、明确保留的原图或失败占位；`image_mode=ignore` 时不插图。完成图片任务后再生成最终 Word。
+先把已复核、已去干扰的结果整理为 [富内容输出](rich-output.md) 中的 `blocks` JSON；含表达式时同时按 [表达式接口](formulas.md) 分类为数学或化学，使用 `runs` 或独立表达式块。合并跨页续句在此阶段完成，导出器不自动猜测或删字。每个 `text` 块对应一个段落；其内换行保留为段内换行。表格用完整单元格及合并跨度。图片按开始前确认的 `image_mode` 依 [图片重绘](figure-redraw.md) 处理（仅当预扫描未发现而正式处理中发现有效图时补问一次），并在对应原位置嵌入已验收的纯矢量 SVG（`word/media/*.svg`，不附隐式 PNG；仅历史 1.3.0 台账或显式 `png` 模式嵌入位图 PNG）、明确保留的原图或失败占位；`image_mode=ignore` 时不插图。完成图片任务后再生成最终 Word。
 
 图片授权与 Word 授权独立：已明确 Word 的任务不重复确认格式，图片回答是不能自动视为需要 Word；图片处理失败也不撤销已完成文字及 Word 输出选择。
 
@@ -71,7 +71,7 @@ python <skill-dir>/scripts/docx_audit.py result.docx --against reviewed.json --o
 python <skill-dir>/scripts/docx_render_review.py result.docx --ledger work/result.render-review.json --template work/pages.template.json
 ```
 
-`--word-confirmed` 只用于记录已得到的用户选择，不得替代真实确认。导出器需要 `python-docx`、Pillow、`lxml`；数学转换另需 `latex2mathml`。保留可编辑文字、原生 Word 表格及嵌入图片，不用整页扫描图代替正文。数学公式经 LaTeX 转换为原生可编辑 OMML；化学表达式默认直接显示，规则见表达式规则中的化学一节；用户明确要求时可传 `--chemistry-format source` 保留源码。二者均不能用图片替代。原题版与学生版用 `--output-mode original|student` 区分，交付状态（正式或草稿）见 [题目结构与输出模式](questions.md)。
+`--word-confirmed` 只用于记录已得到的用户选择，不得替代真实确认。导出器需要 `python-docx`、Pillow、`lxml`、`fonttools`；数学转换另需 `latex2mathml`。保留可编辑文字、原生 Word 表格及嵌入矢量/位图，不用整页扫描图代替正文。数学公式经 LaTeX 转换为原生可编辑 OMML；化学表达式默认直接显示，规则见表达式规则中的化学一节；用户明确要求时可传 `--chemistry-format source` 保留源码。二者均不能用图片替代。原题版与学生版用 `--output-mode original|student` 区分（学生版同步审计矢量重绘图的 `verified_labels` 与全部 XML 文本），交付状态（正式或草稿）见 [题目结构与输出模式](questions.md)。
 
 导出后读取复核 JSON；语法/转换失败、识别不确定或有补充记录的项目必须回看原图。转换失败位置为 `XXX`，原始源码只留在内部记录。依赖缺失或输入结构错误会阻止导出，应解决具体问题，不能声称已完成。`--report` 未指定时报告与 Word 同名，扩展名为 `.review.json`；两个文件均禁止覆盖已有文件。
 

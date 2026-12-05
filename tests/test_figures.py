@@ -60,7 +60,7 @@ def reviews(ledger, status='pass', **changes):
         entry=record['attempts'][-1]
         row={'figure_id':record['figure_id'],'attempt':entry['attempt'],'status':status,
              'reviewed_by':'host_vision','notes':[], 'checks':{check:True for check in CHECKS},
-             **{k:entry[k] for k in ('source_sha256','png_sha256','svg_sha256') if k in entry}}
+             **{k:entry[k] for k in ('source_sha256','png_sha256','svg_sha256','review_preview_sha256') if k in entry}}
         row.update(deepcopy(changes))
         rows.append(row)
     return {'reviews':rows}
@@ -91,12 +91,17 @@ class FigureFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'是 / 否'): generate(self.doc,self.root,self.root/'images')
         ledger=generate(self.doc,self.root,self.root/'images',response='是')
         self.assertEqual(ledger['records'][0]['state'],'awaiting_validation')
-        with Image.open(self.root/ledger['records'][0]['attempts'][0]['png_path']) as image:
+        with Image.open(self.root/ledger['records'][0]['attempts'][0]['review_preview_path']) as image:
             self.assertEqual(image.size,(1200,900))
+        self.assertIsNone(ledger['records'][0]['attempts'][0]['png_path'])
         result,ledger=complete(ledger,reviews(ledger),self.root)
         self.assertTrue(ledger['records'][0]['validated'])
-        self.assertTrue(check_black_white(self.root/result['blocks'][1]['path']))
+        self.assertTrue(safe_svg(self.root/result['blocks'][1]['path']))
         self.assertEqual(result['blocks'][0],self.doc['blocks'][0])
+        # Explicit image_format='png' emits deliverable PNG.
+        ledger_png=generate(self.doc,self.root,self.root/'images_png',response='是',image_format='png')
+        with Image.open(self.root/ledger_png['records'][0]['attempts'][0]['png_path']) as image:
+            self.assertEqual(image.size,(1200,900))
 
     def test_case3_no_skips_images_without_affecting_text(self):
         for response in ('否','不需要','只要文字'):
@@ -119,7 +124,9 @@ class FigureFlowTests(unittest.TestCase):
         ledger=self.generated()
         result,_=complete(ledger,reviews(ledger),self.root)
         self.assertEqual(sum(b['type']=='image' for b in result['blocks']),1)
-        with Image.open(self.root/result['blocks'][1]['path']) as image: self.assertEqual(image.size,(1800,900))
+        self.assertTrue(safe_svg(self.root/result['blocks'][1]['path']))
+        self.assertEqual(ET.fromstring((self.root/result['blocks'][1]['path']).read_text(encoding='utf-8')).attrib['viewBox'],'0 0 600 300')
+        with Image.open(self.root/ledger['records'][0]['attempts'][0]['review_preview_path']) as image: self.assertEqual(image.size,(1800,900))
         self.assertEqual(result['blocks'][1]['figure']['figure_group_id'],'compare-AB')
 
     def test_case6_independent_figures_keep_page_and_parent_order(self):
@@ -224,7 +231,7 @@ class FigureFlowTests(unittest.TestCase):
     def test_candidate_or_original_mutation_invalidates_receipt(self):
         ledger = self.generated()
         row = reviews(ledger)
-        path = self.root / ledger['records'][0]['attempts'][0]['png_path']
+        path = self.root / ledger['records'][0]['attempts'][0]['svg_path']
         original = path.read_bytes()
         path.write_bytes(b'changed')
         with self.assertRaises(ReviewSubmissionError) as caught:
@@ -298,9 +305,13 @@ class FigureFlowTests(unittest.TestCase):
         image=Image.new('RGB',(800,600),'white');ImageDraw.Draw(image).ellipse((200,100,600,500),outline='black',width=4)
         image.save(self.root/'generated.png')
         f=self.doc['figure_task']['figures'][0];f.update(figure_type='illustration',drawing={'generated_png':'generated.png'})
-        ledger=self.generated();result,_=complete(ledger,reviews(ledger),self.root)
+        # In svg default mode, generative PNG without structured scene goes straight to fallback.
+        ledger_svg=self.generated()
+        self.assertEqual(ledger_svg['records'][0]['state'],'failed')
+        # In explicit png mode, generative B/W PNG is accepted.
+        ledger=self.generated(image_format='png');result,_=complete(ledger,reviews(ledger),self.root)
         self.assertEqual(result['blocks'][1]['redraw']['drawing_method'],'generative')
-        self.assertIsNone(result['blocks'][1]['svg_path'])
+        self.assertIsNone(result['blocks'][1].get('svg_path'))
 
     def test_source_and_input_document_are_unchanged(self):
         original=deepcopy(self.doc);hash_before=sha256(self.root/'source.png')
@@ -313,8 +324,8 @@ class FigureFlowTests(unittest.TestCase):
         path=self.root/'reviewed.json';path.write_text(json.dumps(result),encoding='utf-8')
         export(path,self.root/'html')
         self.assertIn('.svg',(self.root/'html/result.md').read_text(encoding='utf-8'))
-        self.assertIn('.png',(self.root/'html/result.html').read_text(encoding='utf-8'))
-        self.assertEqual(len(list((self.root/'html/figures').iterdir())),2)
+        self.assertIn('.svg',(self.root/'html/result.html').read_text(encoding='utf-8'))
+        self.assertEqual(len(list((self.root/'html/figures').iterdir())),1)
         with self.assertRaisesRegex(ValueError,'Confirm Word'):export_docx(path,self.root/'result.docx')
         docx=Document(export_docx(path,self.root/'result.docx',word_confirmed=True,chemistry_format='source'))
         self.assertEqual(len(docx.inline_shapes),1)
@@ -367,7 +378,11 @@ class DrawingTests(unittest.TestCase):
         s['elements'][-1]['runs']=deepcopy(runs);s['structure']['labels'][0]['runs']=deepcopy(runs)
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);render(s,root/'a.svg',root/'a.png',understanding=s['structure'])
-            self.assertIn('baseline-shift="super"',(root/'a.svg').read_text(encoding='utf-8'))
+            svg_txt=(root/'a.svg').read_text(encoding='utf-8')
+            self.assertNotIn('<text',svg_txt)
+            self.assertIn('data-role="label"',svg_txt)
+            render(s,root/'a_txt.svg',understanding=s['structure'],outline_text=False)
+            self.assertIn('baseline-shift="super"',(root/'a_txt.svg').read_text(encoding='utf-8'))
             with self.assertRaisesRegex(ValueError,'font'):
                 render(s,root/'b.svg',root/'b.png',understanding=s['structure'],font_path=root/'missing.ttf')
             self.assertFalse((root/'b.svg').exists())
@@ -436,7 +451,10 @@ class DrawingTests(unittest.TestCase):
             root=Path(temp);render(s,root/'a.svg',root/'a.png',understanding=s['structure'])
             safe_svg(root/'a.svg');check_black_white(root/'a.png')
             xml=(root/'a.svg').read_text(encoding='utf-8')
-            self.assertIn('baseline-shift="sub"',xml)
+            self.assertNotIn('<text',xml)
+            self.assertIn('<path',xml)
+            render(s,root/'a_txt.svg',understanding=s['structure'],outline_text=False)
+            self.assertIn('baseline-shift="sub"',(root/'a_txt.svg').read_text(encoding='utf-8'))
             self.assertEqual(ET.fromstring(xml).attrib['viewBox'],'0 0 400 300')
             with self.assertRaises(FileExistsError):render(s,root/'a.svg',root/'a.png')
 

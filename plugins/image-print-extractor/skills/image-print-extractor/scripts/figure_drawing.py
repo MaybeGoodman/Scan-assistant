@@ -1,20 +1,30 @@
 """Render host-understood diagrams as white/black SVG and PNG; never infer a scene."""
 from copy import deepcopy
 import functools
+from io import BytesIO
 import math
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 from _common import sha256
 
 SVG = 'http://www.w3.org/2000/svg'
 ET.register_namespace('', SVG)
 KINDS = {'line', 'polyline', 'polygon', 'circle', 'ellipse', 'rect', 'arc', 'curve', 'label'}
-CHECKS = ('subject_count','connections','labels','arrow_directions','relative_positions',
-          'geometry','coordinates','black_white','completeness','no_unrelated_elements','scientific_meaning')
+CHECKS = ('subject_count', 'connections', 'labels', 'arrow_directions', 'relative_positions',
+          'geometry', 'coordinates', 'black_white', 'completeness', 'no_unrelated_elements', 'scientific_meaning')
 MIN_PNG = (200, 150)  # Smallest accepted figure PNG (width, height) in pixels.
+MAX_SVG_BYTES = 5_000_000
 STYLES = {'italic', 'upright'}
+IMAGE_FORMATS = ('svg', 'png', 'both')
+
+
+def normalize_image_format(image_format=None):
+    fmt = 'svg' if image_format is None else str(image_format).strip().lower()
+    if fmt not in IMAGE_FORMATS:
+        raise ValueError(f'image_format 只能为 {IMAGE_FORMATS}，收到 {image_format!r}')
+    return fmt
 # Label typography (REQUIREMENTS 25.1): bundled OFL serif first, then system serif fonts, then the
 # former sans-serif list as a flagged fallback. CJK runs keep the system CJK fonts.
 FONT_DIR = Path(__file__).resolve().parent.parent / 'assets' / 'fonts'
@@ -46,6 +56,10 @@ ELEMENTS = {
     'Rf', 'Db', 'Sg', 'Bh', 'Hs', 'Mt', 'Ds', 'Rg', 'Cn', 'Nh', 'Fl', 'Mc', 'Lv', 'Ts', 'Og',
 }
 SUB_SCALE, SUB_SHIFT, SUP_SHIFT = .7, .25, -.4
+TRANSFORM_RE = re.compile(
+    r'^\s*(?:translate\(\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[\s,]+[-+]?(?:\d+(?:\.\d*)?|\.\d+))?\s*\)\s*)?'
+    r'(?:scale\(\s*[+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[\s,]+[+]?(?:\d+(?:\.\d*)?|\.\d+))?\s*\)\s*)?$'
+)
 
 
 def number(value):
@@ -101,9 +115,9 @@ def _element_tokens(word):
 
 def looks_chemical(runs):
     """Element symbols stay upright. Recognised: two-letter IUPAC element symbols (Na, Cl, Fe),
-    multi-element groups before a numeric subscript (CO₂, SO₄), or an element followed by a numeric
-    subscript and another element (H₂O, H₂SO₄, Ca(OH)₂). Math/physics labels like v₀t, R₁+R₂, x²+y,
-    F₁=F₂, AB₁ stay italic. Single-letter formulas such as O₂ still need style: "upright"."""
+    multi-element groups before a numeric subscript (CO2, SO4), or an element followed by a numeric
+    subscript and another element (H2O, H2SO4, Ca(OH)2). Math/physics labels like v0t, R1+R2, x2+y,
+    F1=F2, AB1 stay italic. Single-letter formulas such as O2 still need style: "upright"."""
     for index, run in enumerate(runs):
         text, script = run['text'], run.get('script', 'normal')
         if script == 'normal':
@@ -141,40 +155,51 @@ def samples(element):
     kind = element['kind']
     if kind in {'line', 'polyline', 'polygon'}:
         points = [point(p) for p in element['points']]
-        return points+[points[0]] if kind=='polygon' else points
+        return points + [points[0]] if kind == 'polygon' else points
     if kind == 'curve':
         p = [point(v) for v in element['points']]
-        return [tuple((1-t)**3*p[0][a] + 3*(1-t)**2*t*p[1][a]
-                      + 3*(1-t)*t*t*p[2][a] + t**3*p[3][a] for a in (0, 1))
-                for t in (i / 160 for i in range(161))]
+        n_segs = (len(p) - 1) // 3
+        steps = 160 if n_segs == 1 else 48
+        pts = []
+        for seg in range(n_segs):
+            b0, b1, b2, b3 = p[seg * 3], p[seg * 3 + 1], p[seg * 3 + 2], p[seg * 3 + 3]
+            start_i = 0 if seg == 0 else 1
+            for i in range(start_i, steps + 1):
+                t = i / steps
+                pts.append(tuple(
+                    (1 - t) ** 3 * b0[a] + 3 * (1 - t) ** 2 * t * b1[a]
+                    + 3 * (1 - t) * t * t * b2[a] + t ** 3 * b3[a]
+                    for a in (0, 1)
+                ))
+        return pts
     if kind in {'circle', 'ellipse', 'arc'}:
         x, y = point(element['center'])
         rx = number(element.get('radius', element.get('rx', 0)))
         ry = number(element.get('radius', element.get('ry', 0)))
         start, end = (number(element.get('start', 0)), number(element.get('end', 360)))
-        return [(x + rx*math.cos(math.radians(start+(end-start)*i/180)),
-                 y + ry*math.sin(math.radians(start+(end-start)*i/180))) for i in range(181)]
+        return [(x + rx * math.cos(math.radians(start + (end - start) * i / 180)),
+                 y + ry * math.sin(math.radians(start + (end - start) * i / 180))) for i in range(181)]
     if kind == 'rect':
         x, y = point(element['at'])
         w, h = number(element['width']), number(element['height'])
-        return [(x,y), (x+w,y), (x+w,y+h), (x,y+h), (x,y)]
+        return [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]
     return [point(element['at'])]
 
 
 def arrow_triangle(points, width, start=False):
     tip, back = (points[0], points[1]) if start else (points[-1], points[-2])
-    dx, dy = tip[0]-back[0], tip[1]-back[1]
+    dx, dy = tip[0] - back[0], tip[1] - back[1]
     length = math.hypot(dx, dy)
     if length < 1e-8:
         raise ValueError('Arrow direction must not be zero')
-    ux, uy = dx/length, dy/length
-    size = max(7, width*4)
-    return [tip, (tip[0]-size*ux+size*.4*uy, tip[1]-size*uy-size*.4*ux),
-            (tip[0]-size*ux-size*.4*uy, tip[1]-size*uy+size*.4*ux)]
+    ux, uy = dx / length, dy / length
+    size = max(7, width * 4)
+    return [tip, (tip[0] - size * ux + size * .4 * uy, tip[1] - size * uy - size * .4 * ux),
+            (tip[0] - size * ux - size * .4 * uy, tip[1] - size * uy + size * .4 * ux)]
 
 
 def validate_scene(scene, understanding=None):
-    if not isinstance(scene, dict) or set(scene) - {'width','height','elements','structure'}:
+    if not isinstance(scene, dict) or set(scene) - {'width', 'height', 'elements', 'structure'}:
         raise ValueError('Unsupported scene field')
     w, h = number(scene['width']), number(scene['height'])
     if not (50 <= w <= 1200 and 50 <= h <= 1200):
@@ -183,9 +208,9 @@ def validate_scene(scene, understanding=None):
     if not isinstance(elements, list) or not 1 <= len(elements) <= 1000:
         raise ValueError('Scene must contain 1 to 1000 elements')
     ids = set()
-    allowed = {'id','kind','object_id','points','center','radius','rx','ry','at','width',
-               'height','start','end','fill','stroke_width','dash','arrow','text','runs',
-               'size','anchor','label_id','connection','symbol','style'}
+    allowed = {'id', 'kind', 'object_id', 'points', 'center', 'radius', 'rx', 'ry', 'at', 'width',
+               'height', 'start', 'end', 'fill', 'stroke_width', 'dash', 'arrow', 'text', 'runs',
+               'size', 'anchor', 'label_id', 'connection', 'symbol', 'style'}
     for element in elements:
         if not isinstance(element, dict) or set(element) - allowed:
             extra = sorted(set(element) - allowed) if isinstance(element, dict) else []
@@ -198,43 +223,44 @@ def validate_scene(scene, understanding=None):
                                     or not (element['kind'] == 'label' or element.get('arrow', 'none') != 'none')):
             raise ValueError(f'元素 {eid}：symbol 只用于组件展开产生的固定文字或箭头，不能手写')
         kind = element['kind']
-        if kind not in KINDS or element.get('fill', 'none') not in {'none','black','white'}:
+        if kind not in KINDS or element.get('fill', 'none') not in {'none', 'black', 'white'}:
             raise ValueError('Unsupported primitive or non-black/white fill')
         stroke = number(element.get('stroke_width', 1.5))
         if not .5 <= stroke <= 12:
             raise ValueError('Line width must be printable')
-        if kind in {'line','polyline','polygon','curve'}:
+        if kind in {'line', 'polyline', 'polygon', 'curve'}:
             pts = element.get('points')
-            minimum = 3 if kind == 'polygon' else 2
+            minimum = 4 if kind == 'curve' else (3 if kind == 'polygon' else 2)
             if (not isinstance(pts, list) or not minimum <= len(pts) <= 2000
-                    or kind == 'line' and len(pts) != 2 or kind == 'curve' and len(pts) != 4):
+                    or kind == 'line' and len(pts) != 2
+                    or kind == 'curve' and (len(pts) < 4 or (len(pts) - 1) % 3 != 0)):
                 raise ValueError('Invalid primitive point count')
-        if kind in {'circle','ellipse','arc'}:
-            for key in (('radius',) if kind == 'circle' else ('rx','ry')):
+        if kind in {'circle', 'ellipse', 'arc'}:
+            for key in (('radius',) if kind == 'circle' else ('rx', 'ry')):
                 if not 0 < number(element[key]) <= 1200:
                     raise ValueError('Invalid radius')
-        if kind == 'rect' and any(number(element[k]) <= 0 for k in ('width','height')):
+        if kind == 'rect' and any(number(element[k]) <= 0 for k in ('width', 'height')):
             raise ValueError('Rectangle dimensions must be positive')
-        if kind == 'arc' and not 0 < abs(number(element['end'])-number(element['start'])) <= 360:
+        if kind == 'arc' and not 0 < abs(number(element['end']) - number(element['start'])) <= 360:
             raise ValueError('Invalid arc span')
         arrow = element.get('arrow', 'none')
-        if arrow not in {'none','start','end','both'} or arrow != 'none' and kind not in {'line','polyline','curve','arc'}:
+        if arrow not in {'none', 'start', 'end', 'both'} or arrow != 'none' and kind not in {'line', 'polyline', 'curve', 'arc'}:
             raise ValueError('Unsupported arrow')
         dash = element.get('dash', [])
         if not isinstance(dash, list) or len(dash) > 8 or any(not 0 < number(d) <= 100 for d in dash):
             raise ValueError('Invalid dash pattern')
         if kind == 'label':
             label_runs(element)
-            if not 8 <= number(element.get('size', 18)) <= 72 or element.get('anchor','start') not in {'start','middle','end'}:
+            if not 8 <= number(element.get('size', 18)) <= 72 or element.get('anchor', 'start') not in {'start', 'middle', 'end'}:
                 raise ValueError('Invalid label size or anchor')
         base_pts = samples(element)
         pts = list(base_pts)
-        if arrow in {'start','both'}:
+        if arrow in {'start', 'both'}:
             pts += arrow_triangle(base_pts, stroke, True)
-        if arrow in {'end','both'}:
+        if arrow in {'end', 'both'}:
             pts += arrow_triangle(base_pts, stroke)
-        margin = 0 if kind == 'label' else stroke/2
-        if any(not (margin <= x <= w-margin and margin <= y <= h-margin) for x,y in pts):
+        margin = 0 if kind == 'label' else stroke / 2
+        if any(not (margin <= x <= w - margin and margin <= y <= h - margin) for x, y in pts):
             box = [round(min(x for x, _ in pts) - margin, 1), round(min(y for _, y in pts) - margin, 1),
                    round(max(x for x, _ in pts) + margin, 1), round(max(y for _, y in pts) + margin, 1)]
             raise ValueError(f'Drawing would be clipped by the canvas：元素 {eid} 越界，外框 {box}，'
@@ -277,10 +303,10 @@ def validate_structure(scene, expected):
         raise ValueError(f'Object count or identity differs from source：原图理解有而图中缺少 {sorted(ids - drawn)}；'
                          f'图中多出 {sorted(drawn - ids)}')
     for obj in objects:
-        shapes=[e for e in scene['elements'] if e.get('object_id')==obj['id'] and e['kind']!='label']
-        if obj.get('kind')=='circle' and (not any(e['kind']=='circle' for e in shapes) or any(e['kind']=='ellipse' for e in shapes)):
+        shapes = [e for e in scene['elements'] if e.get('object_id') == obj['id'] and e['kind'] != 'label']
+        if obj.get('kind') == 'circle' and (not any(e['kind'] == 'circle' for e in shapes) or any(e['kind'] == 'ellipse' for e in shapes)):
             raise ValueError('A source circle must not become an ellipse')
-        if obj.get('kind')=='square' and not any(e['kind']=='rect' and abs(e['width']-e['height'])<=.005*max(e['width'],e['height']) for e in shapes):
+        if obj.get('kind') == 'square' and not any(e['kind'] == 'rect' and abs(e['width'] - e['height']) <= .005 * max(e['width'], e['height']) for e in shapes):
             raise ValueError('A source square must preserve equal side lengths')
     by_id = {e['id']: e for e in scene['elements']}
     labels = expected.get('labels', [])
@@ -312,7 +338,7 @@ def validate_structure(scene, expected):
         raise ValueError(f'Connection topology differs from source：缺少 {missing}，多出 {extra}')
     arrows = expected.get('arrows', [])
     wanted = {a['element_id'] for a in arrows}
-    have = {e['id'] for e in scene['elements'] if e.get('arrow','none') != 'none' and not e.get('symbol')}
+    have = {e['id'] for e in scene['elements'] if e.get('arrow', 'none') != 'none' and not e.get('symbol')}
     if wanted != have:
         raise ValueError(f'Arrow count differs from source：缺少 {sorted(wanted - have)}，多出 {sorted(have - wanted)}')
     for arrow in arrows:
@@ -323,32 +349,32 @@ def validate_structure(scene, expected):
             if arrow.get('both') is not True:
                 raise ValueError('Unexpected two-ended arrow')
         else:
-            p, q = (pts[1],pts[0]) if element.get('arrow') == 'start' else (pts[-2],pts[-1])
-            ax, ay = q[0]-p[0], q[1]-p[1]
-            if math.hypot(dx,dy) == 0 or ax*dx+ay*dy <= 0 or abs(ax*dy-ay*dx) > .02*math.hypot(ax,ay)*math.hypot(dx,dy):
+            p, q = (pts[1], pts[0]) if element.get('arrow') == 'start' else (pts[-2], pts[-1])
+            ax, ay = q[0] - p[0], q[1] - p[1]
+            if math.hypot(dx, dy) == 0 or ax * dx + ay * dy <= 0 or abs(ax * dy - ay * dx) > .02 * math.hypot(ax, ay) * math.hypot(dx, dy):
                 raise ValueError('Arrow direction differs from source')
     for relation in expected.get('geometry', []):
         a, b = [by_id[name] for name in relation['elements']]
         kind = relation['kind']
-        if kind in {'parallel','perpendicular','equal_length'}:
+        if kind in {'parallel', 'perpendicular', 'equal_length'}:
             pa, pb = samples(a), samples(b)
-            va = (pa[-1][0]-pa[0][0],pa[-1][1]-pa[0][1])
-            vb = (pb[-1][0]-pb[0][0],pb[-1][1]-pb[0][1])
+            va = (pa[-1][0] - pa[0][0], pa[-1][1] - pa[0][1])
+            vb = (pb[-1][0] - pb[0][0], pb[-1][1] - pb[0][1])
             la, lb = math.hypot(*va), math.hypot(*vb)
-            if la*lb == 0:
+            if la * lb == 0:
                 raise ValueError('Degenerate geometry')
-            error = abs(va[0]*vb[1]-va[1]*vb[0])/(la*lb) if kind == 'parallel' else abs(va[0]*vb[0]+va[1]*vb[1])/(la*lb) if kind == 'perpendicular' else abs(la-lb)/max(la,lb)
+            error = abs(va[0] * vb[1] - va[1] * vb[0]) / (la * lb) if kind == 'parallel' else abs(va[0] * vb[0] + va[1] * vb[1]) / (la * lb) if kind == 'perpendicular' else abs(la - lb) / max(la, lb)
             if error > .005:
-                raise ValueError('Geometry invariant violated: '+kind)
+                raise ValueError('Geometry invariant violated: ' + kind)
         else:
             raise ValueError('Unsupported automatic geometry relation; keep it in source facts and visual review')
-    for curve in expected.get('curves',[]):
-        pts=samples(by_id[curve['element_id']])
-        xd,yd=number(curve.get('x_direction',1)),number(curve.get('y_direction',-1))
-        if xd not in {-1,1} or yd not in {-1,1} or curve.get('trend') not in {'increasing','decreasing'}:
+    for curve in expected.get('curves', []):
+        pts = samples(by_id[curve['element_id']])
+        xd, yd = number(curve.get('x_direction', 1)), number(curve.get('y_direction', -1))
+        if xd not in {-1, 1} or yd not in {-1, 1} or curve.get('trend') not in {'increasing', 'decreasing'}:
             raise ValueError('Unsupported automatic curve trend')
-        sign=1 if curve['trend']=='increasing' else -1
-        if any((q[0]-p[0])*xd<-.001 or (q[1]-p[1])*yd*sign<-.001 for p,q in zip(pts,pts[1:])):
+        sign = 1 if curve['trend'] == 'increasing' else -1
+        if any((q[0] - p[0]) * xd < -.001 or (q[1] - p[1]) * yd * sign < -.001 for p, q in zip(pts, pts[1:])):
             raise ValueError('Curve trend differs from source')
 
 
@@ -356,6 +382,13 @@ def validate_structure(scene, expected):
 def _truetype(path_str, size):
     font = ImageFont.truetype(path_str, size)
     return font, bytes(font.getmask('\U0010ffff'))
+
+
+@functools.lru_cache(maxsize=32)
+def _ttfont(path_str, font_index=0):
+    from fontTools.ttLib import TTFont
+    tt = TTFont(path_str, fontNumber=font_index)
+    return tt, tt.getBestCmap() or {}, tt.getGlyphSet(), tt['hmtx'], tt['head'].unitsPerEm
 
 
 def _load(candidates, size, text):
@@ -407,14 +440,51 @@ def get_font(size, text, font_path=None, style='upright'):
     return pick_font(size, text, font_path, style)[0]
 
 
+def _split_mixed_runs(runs, styles, explicit_element_style, font_path):
+    """Split mixed CJK + ASCII/Greek runs so CJK stays upright CJK and Latin variables get serif italic."""
+    if font_path is not None:
+        return list(zip(runs, styles))
+    expanded = []
+    for run, style in zip(runs, styles):
+        text = run['text']
+        has_cjk = any(_is_cjk(c) for c in text)
+        has_non_cjk = any(not _is_cjk(c) and not c.isspace() for c in text)
+        if not (has_cjk and has_non_cjk):
+            expanded.append((run, style))
+            continue
+        # Split contiguous CJK vs non-CJK fragments
+        buf = [text[0]]
+        cur_cjk = _is_cjk(text[0])
+        parts = []
+        for ch in text[1:]:
+            ch_cjk = cur_cjk if ch.isspace() else _is_cjk(ch)
+            if ch_cjk == cur_cjk:
+                buf.append(ch)
+            else:
+                parts.append((cur_cjk, ''.join(buf)))
+                buf = [ch]
+                cur_cjk = _is_cjk(ch)
+        parts.append((cur_cjk, ''.join(buf)))
+        explicit_run = run.get('style') or explicit_element_style
+        for is_cjk_part, seg in parts:
+            sub_run = {**run, 'text': seg}
+            if is_cjk_part:
+                sub_style = 'upright'
+            else:
+                sub_style = explicit_run or ('upright' if looks_chemical([{'text': seg, 'script': run.get('script', 'normal')}]) else auto_style(seg))
+            expanded.append((sub_run, sub_style))
+    return expanded
+
+
 def layout_label(element, font_path=None, scale=1):
     """Shared by render and canvas fitting: fonts, per-run x offsets, baseline shifts (in scaled pixels).
     Returns {'x', 'y', 'runs': [{'text','script','style','font','dx','dy','width'}], 'fallback'}."""
     x, y = point(element['at'])
     size = element.get('size', 18)
     runs, styles = label_runs(element), label_styles(element)
+    pairs = _split_mixed_runs(runs, styles, element.get('style'), font_path)
     laid, fallback, widths = [], False, []
-    for run, style in zip(runs, styles):
+    for run, style in pairs:
         run_size = max(1, round(size * scale * (1 if run['script'] == 'normal' else SUB_SCALE)))
         font, fell = pick_font(run_size, run['text'], font_path, style)
         fallback = fallback or fell
@@ -428,189 +498,433 @@ def layout_label(element, font_path=None, scale=1):
     return {'x': x, 'y': y, 'size': size, 'runs': laid, 'fallback': fallback}
 
 
+def _round_svg_path(d):
+    return re.sub(r'-?\d+\.\d+', lambda m: f'{float(m.group(0)):.2f}'.rstrip('0').rstrip('.') or '0', d)
+
+
+def _outline_run_paths(run, x_scene, y_scene, run_size_scene, pil_font, scale):
+    """Extract crisp vector <path> d-strings for one laid-out label run using fonttools."""
+    from fontTools.pens.svgPathPen import SVGPathPen
+    from fontTools.pens.transformPen import TransformPen
+
+    font_path = getattr(pil_font, 'path', None)
+    if not font_path or not Path(font_path).is_file():
+        return None
+    tt, cmap, glyph_set, hmtx, upem = _ttfont(str(font_path), getattr(pil_font, 'index', 0) or 0)
+    s = run_size_scene / upem
+    text = run['text']
+    cx = x_scene
+    paths = []
+    for idx, ch in enumerate(text):
+        # Match Pillow's exact string advance placement while transforming glyph outlines.
+        gx = x_scene + pil_font.getlength(text[:idx]) / scale
+        gid = cmap.get(ord(ch))
+        if gid is None or gid not in glyph_set:
+            continue
+        pen = SVGPathPen(glyph_set)
+        tpen = TransformPen(pen, (s, 0, 0, -s, gx, y_scene))
+        glyph_set[gid].draw(tpen)
+        d = pen.getCommands()
+        if d:
+            paths.append(_round_svg_path(d))
+    return paths
+
+
+def _append_svg_label(parent, element, laid, scale, *, outline_text=True, elem_id=None):
+    x, y, size = laid['x'], laid['y'], laid['size']
+    attrs = {'fill': 'black', 'font-size': str(size), 'font-family': SVG_FONT_FAMILY,
+             'text-anchor': element.get('anchor', 'start')}
+    if elem_id:
+        attrs['id'] = elem_id
+    if outline_text:
+        group_attrs = {'data-role': 'label'}
+        if elem_id:
+            group_attrs['id'] = elem_id
+        if element.get('label_id'):
+            group_attrs['data-label-id'] = str(element['label_id'])
+        grp = ET.SubElement(parent, '{' + SVG + '}g', group_attrs)
+        all_outlined = True
+        pending_paths = []
+        for run in laid['runs']:
+            run_size = size * (1 if run['script'] == 'normal' else SUB_SCALE)
+            run_x = run['dx'] / scale
+            run_y = y + run['dy'] / scale
+            paths = _outline_run_paths(run, run_x, run_y, run_size, run['font'], scale)
+            if paths is None:
+                all_outlined = False
+                break
+            pending_paths.extend(paths)
+        if all_outlined:
+            for d in pending_paths:
+                ET.SubElement(grp, '{' + SVG + '}path', {'d': d, 'fill': 'black', 'fill-rule': 'nonzero'})
+            return grp
+        parent.remove(grp)
+    text_attrs = {'x': str(x), 'y': str(y), 'fill': 'black', 'font-size': str(size),
+                  'font-family': SVG_FONT_FAMILY, 'text-anchor': element.get('anchor', 'start')}
+    if elem_id:
+        text_attrs['id'] = elem_id
+    text_el = ET.SubElement(parent, '{' + SVG + '}text', text_attrs)
+    for run in laid['runs']:
+        span_attrs = {'baseline-shift': {'normal': 'baseline', 'sub': 'sub', 'sup': 'super'}[run['script']],
+                      'font-size': str(size * (1 if run['script'] == 'normal' else SUB_SCALE))}
+        if run['style'] == 'italic':
+            span_attrs['font-style'] = 'italic'
+        span = ET.SubElement(text_el, '{' + SVG + '}tspan', span_attrs)
+        span.text = run['text']
+    return text_el
+
+
 def dashed_segments(points, dash):
     if not dash:
         return [points]
     result, index, remaining, visible = [], 0, dash[0], True
-    for p,q in zip(points,points[1:]):
-        length = math.dist(p,q)
+    for p, q in zip(points, points[1:]):
+        length = math.dist(p, q)
         if not length:
             continue
         offset = 0
-        while offset < length-1e-8:
-            step = min(remaining,length-offset)
+        while offset < length - 1e-8:
+            step = min(remaining, length - offset)
             if visible:
-                result.append([(p[0]+(q[0]-p[0])*offset/length,p[1]+(q[1]-p[1])*offset/length),
-                               (p[0]+(q[0]-p[0])*(offset+step)/length,p[1]+(q[1]-p[1])*(offset+step)/length)])
+                result.append([(p[0] + (q[0] - p[0]) * offset / length, p[1] + (q[1] - p[1]) * offset / length),
+                               (p[0] + (q[0] - p[0]) * (offset + step) / length, p[1] + (q[1] - p[1]) * (offset + step) / length)])
             offset += step
             remaining -= step
             if remaining < 1e-8:
-                index = (index+1)%len(dash)
+                index = (index + 1) % len(dash)
                 remaining, visible = dash[index], not visible
     return result
 
 
-def render(scene, svg_path, png_path, *, understanding=None, scale=3, font_path=None):
+def _draw_scene_raster(scene, scale, font_path, *, supersample=3):
+    """Render an already-expanded & validated scene onto a crisp anti-aliased neutral-gray RGB Image."""
+    w, h = scene['width'], scene['height']
+    out_w, out_h = round(w * scale), round(h * scale)
+    ss = max(1, int(supersample))
+    rs = scale * ss
+    canvas = Image.new('L', (out_w * ss, out_h * ss), 255)
+    draw = ImageDraw.Draw(canvas)
+
+    def scaled(pts):
+        return [(round(x * rs), round(y * rs)) for x, y in pts]
+
+    font_fallback = False
+    for element in scene['elements']:
+        kind, pts = element['kind'], samples(element)
+        stroke = element.get('stroke_width', 1.5)
+        if kind == 'label':
+            laid = layout_label(element, font_path, rs)
+            font_fallback = font_fallback or laid['fallback']
+            y = laid['y']
+            for run in laid['runs']:
+                origin = (run['dx'], y * rs + run['dy'])
+                box = draw.textbbox(origin, run['text'], font=run['font'], anchor='ls')
+                if box[0] < 0 or box[1] < 0 or box[2] > canvas.width or box[3] > canvas.height:
+                    raise ValueError(f'Label would be clipped; enlarge canvas or move the label：元素 {element["id"]}，'
+                                     f'外框 {[round(v / rs, 1) for v in box]}，画布 {w:g}×{h:g}')
+                draw.text(origin, run['text'], font=run['font'], fill=0, anchor='ls')
+            continue
+        if kind in {'polygon', 'rect', 'circle', 'ellipse'} and element.get('fill', 'none') != 'none':
+            fill_l = 0 if element['fill'] == 'black' else 255
+            draw.polygon(scaled(pts), fill=fill_l)
+        paths = dashed_segments(pts, element.get('dash', []))
+        line_w = max(1, round(stroke * rs))
+        for path in paths:
+            draw.line(scaled(path), fill=0, width=line_w, joint='curve')
+        for start in ([True, False] if element.get('arrow') == 'both'
+                      else [True] if element.get('arrow') == 'start'
+                      else [False] if element.get('arrow') == 'end' else []):
+            triangle = arrow_triangle(pts, stroke, start)
+            draw.polygon(scaled(triangle), fill=0)
+    if ss > 1:
+        canvas = canvas.resize((out_w, out_h), Image.Resampling.BOX)
+    return canvas.convert('RGB'), font_fallback
+
+
+def _build_svg_tree(scene, font_path, *, outline_text=True):
+    w, h = scene['width'], scene['height']
+    root = ET.Element('{' + SVG + '}svg', {'width': str(w), 'height': str(h), 'viewBox': f'0 0 {w} {h}'})
+    ET.SubElement(root, '{' + SVG + '}rect', {'width': '100%', 'height': '100%', 'fill': 'white'})
+    check_draw = ImageDraw.Draw(Image.new('L', (1, 1)))
+    check_scale = 4
+    font_fallback = False
+    for element in scene['elements']:
+        kind, pts = element['kind'], samples(element)
+        stroke = element.get('stroke_width', 1.5)
+        if kind == 'label':
+            laid = layout_label(element, font_path, check_scale)
+            font_fallback = font_fallback or laid['fallback']
+            y = laid['y']
+            for run in laid['runs']:
+                origin = (run['dx'], y * check_scale + run['dy'])
+                box = check_draw.textbbox(origin, run['text'], font=run['font'], anchor='ls')
+                if box[0] < 0 or box[1] < 0 or box[2] > w * check_scale or box[3] > h * check_scale:
+                    raise ValueError(f'Label would be clipped; enlarge canvas or move the label：元素 {element["id"]}，'
+                                     f'外框 {[round(v / check_scale, 1) for v in box]}，画布 {w:g}×{h:g}')
+            _append_svg_label(root, element, laid, check_scale, outline_text=outline_text, elem_id=element['id'])
+            continue
+        attrs = {'id': element['id'], 'fill': element.get('fill', 'none'), 'stroke': 'black',
+                 'stroke-width': str(stroke), 'stroke-linejoin': 'round', 'stroke-linecap': 'round'}
+        if element.get('dash'):
+            attrs['stroke-dasharray'] = ' '.join(map(str, element['dash']))
+        if kind == 'curve':
+            p = [point(v) for v in element['points']]
+            segs = []
+            for seg in range((len(p) - 1) // 3):
+                c1, c2, c3 = p[seg * 3 + 1], p[seg * 3 + 2], p[seg * 3 + 3]
+                segs.append(f'C {c1[0]} {c1[1]} {c2[0]} {c2[1]} {c3[0]} {c3[1]}')
+            attrs['d'] = f'M {p[0][0]} {p[0][1]} ' + ' '.join(segs)
+            ET.SubElement(root, '{' + SVG + '}path', attrs)
+        elif kind in {'circle', 'ellipse'}:
+            x, y = point(element['center'])
+            attrs.update(cx=str(x), cy=str(y))
+            if kind == 'circle':
+                attrs['r'] = str(element['radius'])
+            else:
+                attrs.update(rx=str(element['rx']), ry=str(element['ry']))
+            ET.SubElement(root, '{' + SVG + '}' + kind, attrs)
+        else:
+            attrs['points'] = ' '.join(f'{x},{y}' for x, y in pts)
+            ET.SubElement(root, '{' + SVG + '}' + ('polygon' if kind == 'polygon' else 'polyline'), attrs)
+        for start in ([True, False] if element.get('arrow') == 'both'
+                      else [True] if element.get('arrow') == 'start'
+                      else [False] if element.get('arrow') == 'end' else []):
+            triangle = arrow_triangle(pts, stroke, start)
+            ET.SubElement(root, '{' + SVG + '}polygon',
+                          {'points': ' '.join(f'{x},{y}' for x, y in triangle), 'fill': 'black'})
+    return root, font_fallback
+
+
+def render(scene, svg_path=None, png_path=None, *, preview_png_path=None, understanding=None, scale=3,
+           font_path=None, outline_text=True, target_width_mm=None):
+    """Expand & validate once, then emit SVG and/or supersampled PNG from the single expanded scene."""
+    if svg_path is None and png_path is None and preview_png_path is None:
+        raise ValueError('At least one of svg_path, png_path or preview_png_path must be specified')
     from figure_components import expand_scene
     scene = expand_scene(scene, understanding=understanding, font_path=font_path)
     scene = deepcopy(validate_scene(scene, understanding))
-    if type(scale) is not int or not 2 <= scale <= 4:
-        raise ValueError('PNG scale must be 2 to 4')
-    # Small valid canvases are upscaled (at most 4x) to reach the PNG size that
-    # check_black_white requires, instead of failing after rendering.
-    scale = max(scale, math.ceil(MIN_PNG[0] / scene['width']), math.ceil(MIN_PNG[1] / scene['height']))
-    svg_path, png_path = Path(svg_path), Path(png_path)
-    if svg_path.exists() or png_path.exists() or svg_path.resolve() == png_path.resolve():
+    if type(scale) is not int or not 2 <= scale <= 6:
+        raise ValueError('PNG scale must be 2 to 6')
+    w, h = scene['width'], scene['height']
+    # Small valid canvases are upscaled to reach MIN_PNG; explicit target_width_mm honours >= 300 DPI.
+    eff_scale = max(scale, math.ceil(MIN_PNG[0] / w), math.ceil(MIN_PNG[1] / h))
+    if target_width_mm is not None:
+        req_px = math.ceil(number(target_width_mm) / 25.4 * 300)
+        eff_scale = max(eff_scale, math.ceil(req_px / w))
+
+    svg_p = Path(svg_path) if svg_path is not None else None
+    png_p = Path(png_path) if png_path is not None else None
+    prv_p = Path(preview_png_path) if preview_png_path is not None else None
+    targets = [p for p in (svg_p, png_p, prv_p) if p is not None]
+    if len({p.resolve() for p in targets}) != len(targets):
         raise FileExistsError('Drawing outputs must be separate new files')
-    w,h = scene['width'],scene['height']
-    root = ET.Element('{'+SVG+'}svg', {'width':str(w),'height':str(h),'viewBox':f'0 0 {w} {h}'})
-    ET.SubElement(root,'{'+SVG+'}rect',{'width':'100%','height':'100%','fill':'white'})
-    image = Image.new('RGB',(round(w*scale),round(h*scale)),'white')
-    draw = ImageDraw.Draw(image)
-    def scaled(pts):
-        return [(round(x*scale),round(y*scale)) for x,y in pts]
+    for p in targets:
+        if p.exists():
+            raise FileExistsError(f'Drawing output already exists: {p}')
+
+    result = {'viewbox_size': [w, h]}
     font_fallback = False
-    for element in scene['elements']:
-        kind,pts = element['kind'],samples(element)
-        stroke = element.get('stroke_width',1.5)
-        if kind == 'label':
-            laid = layout_label(element, font_path, scale)
-            font_fallback = font_fallback or laid['fallback']
-            x,y,size = laid['x'],laid['y'],laid['size']
-            text = ET.SubElement(root,'{'+SVG+'}text',{'x':str(x),'y':str(y),'fill':'black','font-size':str(size),
-                'font-family':SVG_FONT_FAMILY,'text-anchor':element.get('anchor','start')})
-            for run in laid['runs']:
-                origin = (run['dx'], y*scale+run['dy'])
-                box = draw.textbbox(origin,run['text'],font=run['font'],anchor='ls')
-                if box[0]<0 or box[1]<0 or box[2]>image.width or box[3]>image.height:
-                    raise ValueError(f'Label would be clipped; enlarge canvas or move the label：元素 {element["id"]}，'
-                                     f'外框 {[round(v / scale, 1) for v in box]}，画布 {w:g}×{h:g}')
-                draw.text(origin,run['text'],font=run['font'],fill='black',anchor='ls')
-                attrs = {'baseline-shift':{'normal':'baseline','sub':'sub','sup':'super'}[run['script']],
-                         'font-size':str(size*(1 if run['script']=='normal' else SUB_SCALE))}
-                if run['style'] == 'italic':
-                    attrs['font-style'] = 'italic'
-                span = ET.SubElement(text,'{'+SVG+'}tspan',attrs)
-                span.text = run['text']
-            continue
-        if kind in {'polygon','rect','circle','ellipse'} and element.get('fill','none') != 'none':
-            draw.polygon(scaled(pts),fill=element['fill'])
-        paths = dashed_segments(pts,element.get('dash',[]))
-        for path in paths:
-            draw.line(scaled(path),fill='black',width=max(1,round(stroke*scale)),joint='curve')
-        attrs = {'id':element['id'],'fill':element.get('fill','none'),'stroke':'black','stroke-width':str(stroke),'stroke-linejoin':'round','stroke-linecap':'round'}
-        if element.get('dash'):
-            attrs['stroke-dasharray'] = ' '.join(map(str,element['dash']))
-        if kind == 'curve':
-            p = [point(v) for v in element['points']]
-            attrs['d'] = f'M {p[0][0]} {p[0][1]} C '+ ' '.join(f'{x} {y}' for x,y in p[1:])
-            ET.SubElement(root,'{'+SVG+'}path',attrs)
-        elif kind in {'circle','ellipse'}:
-            x,y = point(element['center'])
-            attrs.update(cx=str(x),cy=str(y))
-            if kind == 'circle': attrs['r']=str(element['radius'])
-            else: attrs.update(rx=str(element['rx']),ry=str(element['ry']))
-            ET.SubElement(root,'{'+SVG+'}'+kind,attrs)
-        else:
-            attrs['points']=' '.join(f'{x},{y}' for x,y in pts)
-            ET.SubElement(root,'{'+SVG+'}'+('polygon' if kind=='polygon' else 'polyline'),attrs)
-        for start in ([True,False] if element.get('arrow')=='both' else [True] if element.get('arrow')=='start' else [False] if element.get('arrow')=='end' else []):
-            triangle = arrow_triangle(pts,stroke,start)
-            draw.polygon(scaled(triangle),fill='black')
-            ET.SubElement(root,'{'+SVG+'}polygon',{'points':' '.join(f'{x},{y}' for x,y in triangle),'fill':'black'})
-    # Hard two-color raster; text antialiasing is thresholded after high-resolution drawing.
-    image = image.convert('L').point(lambda p: 255 if p>=160 else 0).convert('RGB')
-    svg_path.parent.mkdir(parents=True,exist_ok=True)
-    png_path.parent.mkdir(parents=True,exist_ok=True)
-    created=[]
+    created = []
     try:
-        with svg_path.open('xb') as stream:
-            created.append(svg_path)
-            stream.write(ET.tostring(root,encoding='utf-8',xml_declaration=True))
-        with png_path.open('xb') as stream:
-            created.append(png_path)
-            # Keep the physical size independent of the upscale: 100 scene units per inch.
-            dpi = 100 * scale
-            image.save(stream,format='PNG',dpi=(dpi,dpi))
+        if svg_p is not None:
+            root, svg_fb = _build_svg_tree(scene, font_path, outline_text=outline_text)
+            font_fallback = font_fallback or svg_fb
+            svg_p.parent.mkdir(parents=True, exist_ok=True)
+            svg_bytes = ET.tostring(root, encoding='utf-8', xml_declaration=True)
+            safe_svg_bytes(svg_bytes)
+            with svg_p.open('xb') as stream:
+                created.append(svg_p)
+                stream.write(svg_bytes)
+            result['svg_sha256'] = sha256(svg_p)
+
+        if png_p is not None or prv_p is not None:
+            image, ras_fb = _draw_scene_raster(scene, eff_scale, font_path, supersample=3)
+            font_fallback = font_fallback or ras_fb
+            dpi = 100 * eff_scale
+            for dst in (png_p, prv_p):
+                if dst is None:
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with dst.open('xb') as stream:
+                    created.append(dst)
+                    image.save(stream, format='PNG', dpi=(dpi, dpi))
+            if png_p is not None:
+                result['png_sha256'] = sha256(png_p)
+            result['size'] = list(image.size)
     except Exception:
-        for path in created: path.unlink(missing_ok=True)
+        for path in created:
+            path.unlink(missing_ok=True)
         raise
-    result = {'png_sha256':sha256(png_path),'svg_sha256':sha256(svg_path),'size':list(image.size)}
     if font_fallback:
         result['font_fallback'] = True  # serif fonts unavailable; review may not pass as 'pass'
     return result
 
 
+def render_to_png_bytes(scene, *, understanding=None, scale=3, font_path=None, target_width_mm=None):
+    """In-memory PNG rasterization from a validated scene (zero disk PNG side effects)."""
+    from figure_components import expand_scene
+    scene = expand_scene(scene, understanding=understanding, font_path=font_path)
+    scene = deepcopy(validate_scene(scene, understanding))
+    w, h = scene['width'], scene['height']
+    eff_scale = max(scale, math.ceil(MIN_PNG[0] / w), math.ceil(MIN_PNG[1] / h))
+    if target_width_mm is not None:
+        eff_scale = max(eff_scale, math.ceil(math.ceil(number(target_width_mm) / 25.4 * 300) / w))
+    image, _ = _draw_scene_raster(scene, eff_scale, font_path, supersample=3)
+    buf = BytesIO()
+    dpi = 100 * eff_scale
+    image.save(buf, format='PNG', dpi=(dpi, dpi))
+    return buf.getvalue()
+
+
 def check_black_white(path):
+    """Verify opaque, pure-white-background, strictly neutral-gray/black PNG (allows AA gray edges)."""
     with Image.open(path) as image:
-        if image.format!='PNG' or image.width<MIN_PNG[0] or image.height<MIN_PNG[1]:
+        if image.format != 'PNG' or image.width < MIN_PNG[0] or image.height < MIN_PNG[1]:
             raise ValueError('Expected a sufficiently large PNG')
-        rgb=image.convert('RGBA')
-        colors=rgb.getcolors(3)
-        if not colors or any(color not in {(0,0,0,255),(255,255,255,255)} for _,color in colors):
+        rgba = image.convert('RGBA')
+        r, g, b, a = rgba.split()
+        if a.getextrema() != (255, 255):
             raise ValueError('Figure must be opaque pure white and black')
-        if {color for _,color in colors}!={(0,0,0,255),(255,255,255,255)}:
+        if ImageChops.difference(r, g).getbbox() is not None or ImageChops.difference(r, b).getbbox() is not None:
+            raise ValueError('Figure must be opaque pure white and black')
+        hist = r.histogram()
+        total = image.width * image.height
+        white_ratio = hist[255] / total
+        black_pixels = sum(hist[:33])
+        mid_gray_ratio = sum(hist[64:224]) / total
+        if white_ratio < 0.70 or mid_gray_ratio >= 0.25:
+            raise ValueError('Figure must be opaque pure white and black')
+        if black_pixels == 0:
             raise ValueError('Figure must contain both white background and black content')
     return True
 
 
 def validate_redraw_metadata(block):
-    data=block.get('redraw')
-    if not isinstance(data,dict): raise ValueError('Invalid redraw metadata')
-    review=data.get('review',{})
-    checks=review.get('checks',{})
-    if (review.get('status') not in {'pass','minor_issue'} or review.get('reviewed_by')!='host_vision'
-            or set(checks)!=set(CHECKS) or any(v is not True for v in checks.values())):
+    data = block.get('redraw')
+    if not isinstance(data, dict):
+        raise ValueError('Invalid redraw metadata')
+    review = data.get('review', {})
+    checks = review.get('checks', {})
+    if (review.get('status') not in {'pass', 'minor_issue'} or review.get('reviewed_by') != 'host_vision'
+            or set(checks) != set(CHECKS) or any(v is not True for v in checks.values())):
         raise ValueError('Redrawn images require a complete passing host visual review')
-    for key in ('source_sha256','png_sha256'):
-        value=data.get(key)
-        if (not isinstance(value,str) or len(value)!=64 or any(c not in '0123456789abcdef' for c in value)
-                or review.get(key)!=value):
+
+    def _valid_hex(val):
+        return isinstance(val, str) and len(val) == 64 and all(c in '0123456789abcdef' for c in val)
+
+    img_fmt = data.get('image_format')
+    if img_fmt not in (None, *IMAGE_FORMATS):
+        raise ValueError('Invalid redraw image_format')
+    src = data.get('source_sha256')
+    if not _valid_hex(src) or review.get('source_sha256') != src:
+        raise ValueError('Redraw review must bind source and generated hashes')
+
+    need_png = img_fmt in {'png', 'both'} or img_fmt is None
+    need_svg = img_fmt in {'svg', 'both'} or bool(block.get('svg_path'))
+    if need_png:
+        png_h = data.get('png_sha256')
+        if not _valid_hex(png_h) or review.get('png_sha256') != png_h:
             raise ValueError('Redraw review must bind source and generated hashes')
-    if block.get('svg_path') and (not data.get('svg_sha256') or review.get('svg_sha256')!=data['svg_sha256']):
-        raise ValueError('SVG review hash is missing or mismatched')
+    if need_svg:
+        svg_h = data.get('svg_sha256')
+        if not _valid_hex(svg_h) or review.get('svg_sha256') != svg_h:
+            raise ValueError('SVG review hash is missing or mismatched')
+
+
+def safe_svg_bytes(data):
+    if len(data) > MAX_SVG_BYTES or b'<!' in data:
+        raise ValueError('SVG declarations and external entities are forbidden')
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError('Invalid SVG XML') from exc
+    tags = {'svg', 'g', 'rect', 'polygon', 'polyline', 'path', 'circle', 'ellipse', 'line', 'text', 'tspan'}
+    attrs = {'width', 'height', 'viewBox', 'fill', 'fill-rule', 'stroke', 'stroke-width', 'stroke-linejoin',
+             'stroke-linecap', 'stroke-dasharray', 'id', 'points', 'd', 'cx', 'cy', 'r', 'rx', 'ry',
+             'x', 'y', 'x1', 'y1', 'x2', 'y2', 'transform', 'font-size', 'font-family', 'text-anchor',
+             'baseline-shift', 'font-style', 'data-subfigure-id', 'data-label-id', 'data-role'}
+    if root.tag != '{' + SVG + '}svg':
+        raise ValueError('Expected SVG root')
+    vb = root.get('viewBox')
+    if vb is not None:
+        parts = vb.split()
+        if len(parts) != 4:
+            raise ValueError('Invalid SVG viewBox')
+        vals = [float(v) for v in parts]
+        if any(not math.isfinite(v) for v in vals) or vals[2] <= 0 or vals[3] <= 0:
+            raise ValueError('Invalid SVG viewBox dimensions')
+    seen_ids = set()
+    for element in root.iter():
+        if element.tag not in {'{' + SVG + '}' + tag for tag in tags} or set(element.attrib) - attrs:
+            raise ValueError('SVG supports only local inert drawing primitives')
+        eid = element.get('id')
+        if eid is not None:
+            if not eid or eid in seen_ids:
+                raise ValueError(f'Duplicate or empty SVG element id: {eid!r}')
+            seen_ids.add(eid)
+        for attribute in ('stroke', 'fill'):
+            if element.get(attribute, 'none') not in {'black', 'white', 'none'}:
+                raise ValueError('SVG must use only black and white')
+        if 'fill-rule' in element.attrib and element.attrib['fill-rule'] not in {'nonzero', 'evenodd'}:
+            raise ValueError('Unsupported SVG fill-rule')
+        if 'transform' in element.attrib:
+            tr = element.attrib['transform']
+            if not TRANSFORM_RE.fullmatch(tr):
+                raise ValueError('SVG transform only allows translate and uniform scale')
+            m_scale = re.search(r'scale\(([^)]+)\)', tr)
+            if m_scale:
+                nums = [float(v) for v in re.split(r'[\s,]+', m_scale.group(1).strip()) if v]
+                if not nums or any(v <= 0 for v in nums) or (len(nums) == 2 and abs(nums[0] - nums[1]) > 1e-6) or len(nums) > 2:
+                    raise ValueError('Non-uniform or non-positive SVG scale is forbidden')
+    return root
 
 
 def safe_svg(path):
-    data=Path(path).read_bytes()
-    if len(data)>2_000_000 or b'<!' in data:
-        raise ValueError('SVG declarations and external entities are forbidden')
-    root=ET.fromstring(data)
-    tags={'svg','rect','polygon','polyline','path','circle','ellipse','text','tspan'}
-    attrs={'width','height','viewBox','fill','stroke','stroke-width','stroke-linejoin','stroke-linecap',
-           'stroke-dasharray','id','points','d','cx','cy','r','rx','ry','x','y','font-size','font-family',
-           'text-anchor','baseline-shift','font-style'}
-    if root.tag!='{'+SVG+'}svg': raise ValueError('Expected SVG root')
-    for element in root.iter():
-        if element.tag not in {'{'+SVG+'}'+tag for tag in tags} or set(element.attrib)-attrs:
-            raise ValueError('SVG supports only local inert drawing primitives')
-        for attribute in ('stroke','fill'):
-            if element.get(attribute,'none') not in {'black','white','none'}:
-                raise ValueError('SVG must use only black and white')
+    safe_svg_bytes(Path(path).read_bytes())
     return path
 
 
-def check_print_readability(scene, *, font_path=None, target_width_mm=80.0, min_label_mm=1.4):
-    """Deterministic print-readability check at equivalent print width (V1.1 Section 5.3)."""
-    from figure_components import check_label_overlaps, expand_scene
+def _svg_dimensions(svg_path):
+    root = ET.fromstring(Path(svg_path).read_bytes())
+    vb = root.get('viewBox')
+    if vb:
+        parts = [float(v) for v in vb.split()]
+        if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
+            return parts[2], parts[3], root
+    return float(root.attrib['width']), float(root.attrib['height']), root
+
+
+def check_print_readability(scene, *, font_path=None, target_width_mm=80.0, min_label_mm=1.3, min_stroke_mm=0.10):
+    """Deterministic print-readability check at equivalent print width (V1.1 5.3 / 1.4.0 4.1)."""
+    from figure_components import check_label_element_collisions, check_label_overlaps, expand_scene
     expanded = expand_scene(scene, font_path=font_path)
     width = number(expanded['width'])
     mm_per_unit = target_width_mm / width
     labels = [e for e in expanded['elements'] if isinstance(e, dict) and e.get('kind') == 'label']
     min_size = min((number(e.get('size', 18)) for e in labels), default=None)
     min_mm = round(min_size * mm_per_unit, 2) if min_size is not None else None
+    non_labels = [e for e in expanded['elements'] if isinstance(e, dict) and e.get('kind') != 'label']
+    min_stroke = min((number(e.get('stroke_width', 1.5)) for e in non_labels), default=None)
+    min_stroke_actual_mm = round(min_stroke * mm_per_unit, 3) if min_stroke is not None else None
     overlaps = check_label_overlaps(expanded['elements'], font_path=font_path)
+    collisions = check_label_element_collisions(expanded['elements'], font_path=font_path)
     issues = []
     if overlaps:
         issues.append(f'存在重叠标注：{overlaps}')
+    if collisions:
+        issues.append(f'标注与线条/器材重叠：{collisions}')
     if min_mm is not None and min_mm < min_label_mm:
         issues.append(f'最小标注在 {target_width_mm:g} mm 宽度下仅 {min_mm:.2f} mm（低于 {min_label_mm:g} mm 阈值）')
+    if min_stroke_actual_mm is not None and min_stroke_actual_mm < min_stroke_mm:
+        issues.append(f'最细线条在 {target_width_mm:g} mm 宽度下仅 {min_stroke_actual_mm:.3f} mm（低于 {min_stroke_mm:g} mm 阈值）')
     return {
         'ok': not issues,
         'target_width_mm': target_width_mm,
         'canvas_size': [expanded['width'], expanded['height']],
         'min_label_mm': min_mm,
+        'min_stroke_mm': min_stroke_actual_mm,
         'label_overlaps': overlaps,
+        'label_collisions': collisions,
         'issues': issues,
     }
 
@@ -645,80 +959,98 @@ def render_placeholder_tile(label_text, output_png, *, width_px=600, height_px=4
     return {'png_sha256': sha256(output_png), 'size': [width_px, height_px]}
 
 
-def _shift_svg_element(el, dx, dy, prefix):
-    """Return a deep copy of an SVG primitive shifted by (dx, dy) in SVG user units."""
+def render_placeholder_svg_tile(label_text, output_svg, *, preview_png=None, width=200, height=150,
+                                font_path=None, outline_text=True):
+    """Render a self-contained pure-vector placeholder SVG tile (with optional internal review preview)."""
+    text = f'[{label_text}]' if not (label_text.startswith('[') and label_text.endswith(']')) else label_text
+    font_size = max(10, min(14, round(width / max(12, len(text) + 2))))
+    try:
+        pick_font(font_size * 3, text, font_path=font_path, style='upright')
+    except ValueError:
+        ascii_only = ''.join(ch for ch in label_text if 32 <= ord(ch) < 127).strip(' :[]') or 'figure'
+        text = f'[{ascii_only}: fallback]'
+        font_size = max(10, min(14, round(width / max(12, len(text) + 2))))
+    scene = {
+        'width': width, 'height': height,
+        'elements': [
+            {'id': 'ph_frame', 'kind': 'rect', 'at': [6, 6], 'width': width - 12, 'height': height - 12, 'stroke_width': 1.2},
+            {'id': 'ph_text', 'kind': 'label', 'at': [width / 2, height / 2 + font_size * 0.35],
+             'anchor': 'middle', 'size': font_size, 'text': text, 'style': 'upright'},
+        ],
+    }
+    return render(scene, svg_path=output_svg, preview_png_path=preview_png, font_path=font_path, outline_text=outline_text)
+
+
+def _prefix_svg_ids(el, prefix):
     out = deepcopy(el)
-    if 'id' in out.attrib:
-        out.attrib['id'] = f'{prefix}__{out.attrib["id"]}'
-    tag = out.tag.split('}')[-1]
-    if tag in {'rect', 'text'}:
-        if 'x' in out.attrib:
-            out.attrib['x'] = f'{float(out.attrib["x"]) + dx:g}'
-        if 'y' in out.attrib:
-            out.attrib['y'] = f'{float(out.attrib["y"]) + dy:g}'
-    elif tag in {'circle', 'ellipse'}:
-        out.attrib['cx'] = f'{float(out.attrib["cx"]) + dx:g}'
-        out.attrib['cy'] = f'{float(out.attrib["cy"]) + dy:g}'
-    elif tag in {'polygon', 'polyline'}:
-        pairs = []
-        for token in out.attrib.get('points', '').split():
-            xs, ys = token.split(',')
-            pairs.append(f'{float(xs) + dx:g},{float(ys) + dy:g}')
-        out.attrib['points'] = ' '.join(pairs)
-    elif tag == 'path':
-        # Our renderer only emits 'M x y C x1 y1 x2 y2 x3 y3'
-        tokens = out.attrib.get('d', '').split()
-        shifted = []
-        i = 0
-        while i < len(tokens):
-            if tokens[i] in {'M', 'L', 'C'}:
-                cmd = tokens[i]
-                shifted.append(cmd)
-                i += 1
-                count = 3 if cmd == 'C' else 1
-                for _ in range(count):
-                    shifted.append(f'{float(tokens[i]) + dx:g}')
-                    shifted.append(f'{float(tokens[i + 1]) + dy:g}')
-                    i += 2
-            else:
-                shifted.append(tokens[i])
-                i += 1
-        out.attrib['d'] = ' '.join(shifted)
+    for node in out.iter():
+        if 'id' in node.attrib:
+            node.attrib['id'] = f'{prefix}__{node.attrib["id"]}'
     return out
 
 
-def compose_group_tiles(tiles, output_png, *, output_svg=None, layout=None, font_path=None):
-    """Compose subfigure tiles into one figure-group PNG (and combined safe SVG if all tiles are structured SVGs).
+def _render_caption_strip(text, width_px, height_px, font_path):
+    ss = 3
+    strip = Image.new('L', (max(1, width_px) * ss, max(1, height_px) * ss), 255)
+    draw = ImageDraw.Draw(strip)
+    font, fallback_font = pick_font(30 * ss, text, font_path=font_path, style='upright')
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    cx = (width_px * ss - tw) // 2
+    cy = 4 * ss
+    draw.text((cx, cy), text, font=font, fill=0)
+    return strip.resize((max(1, width_px), max(1, height_px)), Image.Resampling.BOX).convert('RGB'), fallback_font
 
-    Returns {'png_sha256', 'size', 'subfigure_regions': {subid: [x, y, w, h]},
-             'svg_sha256' (optional), 'contains_original_fallback': bool}.
+
+def compose_group_tiles(tiles, output_png=None, *, output_svg=None, preview_png=None, layout=None,
+                        font_path=None, outline_text=True):
+    """Compose subfigure tiles into SVG and/or PNG using a single deterministic grid layout.
+
+    Returns {'size' | 'size_scene', 'subfigure_regions' | 'subfigure_regions_svg',
+             'svg_sha256' (optional), 'png_sha256' (optional), 'contains_original_fallback': bool}.
     """
     if not tiles:
         raise ValueError('图组至少需要一个子图分区')
+    if output_png is None and output_svg is None and preview_png is None:
+        raise ValueError('图组合成至少需要一种输出路径')
     layout = layout or {}
     mode = layout.get('mode', 'horizontal')
     if mode not in {'horizontal', 'vertical', 'grid'}:
         raise ValueError('图组 layout.mode 只能为 horizontal、vertical 或 grid')
-    gap = int(layout.get('gap', 36))
-    padding = int(layout.get('padding', 24))
+    gap_px = int(layout.get('gap', 36))
+    padding_px = int(layout.get('padding', 24))
     caption_pos = layout.get('caption_position', 'none')
     if caption_pos not in {'none', 'bottom', 'top'}:
         raise ValueError('图组 layout.caption_position 只能为 none、bottom 或 top')
+    scale = 3.0  # Standard 3x PNG-to-SVG ratio (300 dpi = 100 scene units/inch)
 
     loaded = []
     has_original_fallback = False
     for tile in tiles:
-        p = Path(tile['png_path'])
-        with Image.open(p) as im:
-            im.load()
-            rgb = im.convert('RGB')
-            dpi = im.info.get('dpi', (300, 300))[0]
+        raster_src = tile.get('png_path') or tile.get('preview_png_path')
+        svg_src = tile.get('svg_path')
+        rgb = None
+        if raster_src is not None and (output_png is not None or preview_png is not None):
+            with Image.open(Path(raster_src)) as im:
+                im.load()
+                rgb = im.convert('RGB')
+        if svg_src is not None:
+            sw, sh, sub_root = _svg_dimensions(svg_src)
+            pw, ph = (rgb.width, rgb.height) if rgb is not None else (round(sw * scale), round(sh * scale))
+        elif rgb is not None:
+            pw, ph = rgb.width, rgb.height
+            sw, sh = round(pw / scale, 4), round(ph / scale, 4)
+            sub_root = None
+        else:
+            raise ValueError(f'子图 {tile.get("subfigure_id")} 缺少可用的 SVG 或 PNG 资源')
         if tile.get('is_original_fallback'):
             has_original_fallback = True
-        loaded.append({**tile, 'image': rgb, 'w': rgb.width, 'h': rgb.height,
-                       'dpi': float(dpi) if isinstance(dpi, (int, float)) and 72 <= dpi <= 1200 else 300.0})
+        loaded.append({**tile, 'image': rgb, 'w': pw, 'h': ph, 'sw': sw, 'sh': sh, 'sub_root': sub_root})
 
-    caption_h = 44 if (caption_pos != 'none' and any(t.get('label') for t in loaded)) else 0
+    has_captions = caption_pos != 'none' and any(t.get('label') for t in loaded)
+    caption_h_px = 44 if has_captions else 0
+    group_caption = str(layout['group_caption']).strip() if layout.get('group_caption') else None
+    group_cap_h = 40 if group_caption else 0
     n = len(loaded)
     if mode == 'horizontal':
         cols = n
@@ -735,97 +1067,126 @@ def compose_group_tiles(tiles, output_png, *, output_svg=None, layout=None, font
     for idx, t in enumerate(loaded):
         r, c = divmod(idx, cols)
         col_w[c] = max(col_w[c], t['w'])
-        row_h[r] = max(row_h[r], t['h'] + caption_h)
+        row_h[r] = max(row_h[r], t['h'] + caption_h_px)
 
-    total_w = padding * 2 + sum(col_w) + gap * (cols - 1)
-    total_h = padding * 2 + sum(row_h) + gap * (rows - 1)
-    canvas = Image.new('RGB', (total_w, total_h), 'white')
-    draw = ImageDraw.Draw(canvas)
-    regions = {}
-    font_fallback = False
-
-    y_cursor = padding
+    total_w = padding_px * 2 + sum(col_w) + gap_px * (cols - 1)
+    total_h = padding_px * 2 + sum(row_h) + gap_px * (rows - 1) + group_cap_h
+    regions_px = {}
+    regions_svg = {}
+    caption_placements = []
+    y_cursor = padding_px
     for r in range(rows):
-        x_cursor = padding
+        x_cursor = padding_px
         for c in range(cols):
             idx = r * cols + c
             if idx >= n:
                 break
             t = loaded[idx]
             tile_x = x_cursor + (col_w[c] - t['w']) // 2
-            tile_y = y_cursor + (caption_h if caption_pos == 'top' else 0) + (row_h[r] - caption_h - t['h']) // 2
-            canvas.paste(t['image'], (tile_x, tile_y))
-            regions[t['subfigure_id']] = [tile_x, tile_y, t['w'], t['h']]
-            if caption_h and t.get('label'):
-                lbl = str(t['label'])
-                font, fallback_font = pick_font(30, lbl, font_path=font_path, style='upright')
-                font_fallback |= fallback_font
-                bbox = draw.textbbox((0, 0), lbl, font=font)
-                tw = bbox[2] - bbox[0]
-                cx = x_cursor + (col_w[c] - tw) // 2
-                cy = y_cursor + 4 if caption_pos == 'top' else (y_cursor + row_h[r] - caption_h + 6)
-                draw.text((cx, cy), lbl, font=font, fill='black')
-            x_cursor += col_w[c] + gap
-        y_cursor += row_h[r] + gap
+            tile_y = y_cursor + (caption_h_px if caption_pos == 'top' else 0) + (row_h[r] - caption_h_px - t['h']) // 2
+            sid = t['subfigure_id']
+            regions_px[sid] = [tile_x, tile_y, t['w'], t['h']]
+            regions_svg[sid] = [round(tile_x / scale, 2), round(tile_y / scale, 2),
+                                round(t['sw'], 2), round(t['sh'], 2)]
+            if caption_h_px and t.get('label'):
+                cy_px = y_cursor if caption_pos == 'top' else (y_cursor + row_h[r] - caption_h_px)
+                caption_placements.append((t, x_cursor, cy_px, col_w[c], tile_x, tile_y))
+            x_cursor += col_w[c] + gap_px
+        y_cursor += row_h[r] + gap_px
 
-    if not has_original_fallback:
-        canvas = canvas.convert('L').point(lambda p: 255 if p >= 160 else 0).convert('RGB')
+    out_png_p = Path(output_png) if output_png is not None else None
+    prv_png_p = Path(preview_png) if preview_png is not None else None
+    out_svg_p = Path(output_svg) if output_svg is not None else None
+    for p in (out_png_p, prv_png_p, out_svg_p):
+        if p is not None and p.exists():
+            raise FileExistsError(p)
 
-    output_png = Path(output_png)
-    if output_png.exists():
-        raise FileExistsError(output_png)
-    output_png.parent.mkdir(parents=True, exist_ok=True)
+    svg_w, svg_h = round(total_w / scale, 2), round(total_h / scale, 2)
+    font_fallback = False
     created = []
-    result = {'size': [total_w, total_h], 'subfigure_regions': regions,
-              'contains_original_fallback': has_original_fallback}
-    if font_fallback:
-        result['font_fallback'] = True
-    try:
-        with output_png.open('xb') as stream:
-            created.append(output_png)
-            canvas.save(stream, format='PNG', dpi=(300, 300))
-        result['png_sha256'] = sha256(output_png)
+    result = {
+        'size': [total_w, total_h],
+        'viewbox_size': [svg_w, svg_h],
+        'subfigure_regions': regions_px,
+        'subfigure_regions_svg': regions_svg,
+        'contains_original_fallback': has_original_fallback,
+    }
 
-        # Compose combined SVG only when requested AND every tile has a valid structured SVG
-        if output_svg is not None and all(t.get('svg_path') for t in loaded) and not has_original_fallback:
-            output_svg = Path(output_svg)
-            if output_svg.exists():
-                raise FileExistsError(output_svg)
-            scale = 3.0  # Standard 3x PNG-to-SVG ratio (300 dpi = 100 scene units/inch)
-            svg_w, svg_h = round(total_w / scale, 2), round(total_h / scale, 2)
+    try:
+        # 1. Raster output (explicit PNG and/or internal preview PNG)
+        if out_png_p is not None or prv_png_p is not None:
+            canvas = Image.new('RGB', (total_w, total_h), 'white')
+            for t in loaded:
+                if t['image'] is None:
+                    raise ValueError(f'子图 {t["subfigure_id"]} 缺少光栅预览图像用于合成')
+                tx, ty, _, _ = regions_px[t['subfigure_id']]
+                canvas.paste(t['image'], (tx, ty))
+            for t, cx_box, cy_box, cw_box, _, _ in caption_placements:
+                strip, fb = _render_caption_strip(str(t['label']), cw_box, caption_h_px, font_path)
+                font_fallback |= fb
+                canvas.paste(strip, (cx_box, cy_box))
+            if group_caption:
+                gstrip, gfb = _render_caption_strip(group_caption, total_w, group_cap_h, font_path)
+                font_fallback |= gfb
+                canvas.paste(gstrip, (0, total_h - group_cap_h - max(4, padding_px // 3)))
+            for dst in (out_png_p, prv_png_p):
+                if dst is None:
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with dst.open('xb') as stream:
+                    created.append(dst)
+                    canvas.save(stream, format='PNG', dpi=(300, 300))
+            if out_png_p is not None:
+                result['png_sha256'] = sha256(out_png_p)
+
+        # 2. Pure vector SVG composition (when requested and all tiles have valid structured SVGs)
+        if out_svg_p is not None and all(t['sub_root'] is not None for t in loaded) and not has_original_fallback:
             root = ET.Element('{' + SVG + '}svg', {'width': str(svg_w), 'height': str(svg_h),
                                                     'viewBox': f'0 0 {svg_w} {svg_h}'})
             ET.SubElement(root, '{' + SVG + '}rect', {'width': '100%', 'height': '100%', 'fill': 'white'})
             for t in loaded:
-                tx, ty, tw, th = regions[t['subfigure_id']]
-                sub_root = ET.fromstring(Path(t['svg_path']).read_bytes())
-                sub_w = float(sub_root.attrib['width'])
-                sub_scale = tw / sub_w if sub_w > 0 else scale
-                dx, dy = tx / sub_scale, ty / sub_scale
-                for child in sub_root:
-                    # Skip background white full-canvas rect of child SVG
+                sid = t['subfigure_id']
+                tx, ty, tw, th = regions_px[sid]
+                sub_scale = tw / t['sw'] if t['sw'] > 0 else scale
+                dx, dy = round(tx / scale, 2), round(ty / scale, 2)
+                grp_attrs = {'id': f'sub__{sid}', 'data-subfigure-id': sid, 'transform': f'translate({dx:g},{dy:g})'}
+                if abs(sub_scale - scale) > 1e-3:
+                    ratio = round(sub_scale / scale, 4)
+                    grp_attrs['transform'] = f'translate({dx:g},{dy:g}) scale({ratio:g})'
+                grp = ET.SubElement(root, '{' + SVG + '}g', grp_attrs)
+                for child in t['sub_root']:
                     if child.tag == '{' + SVG + '}rect' and child.attrib.get('width') == '100%' and child.attrib.get('height') == '100%':
                         continue
-                    root.append(_shift_svg_element(child, dx, dy, t['subfigure_id']))
-                if caption_h and t.get('label'):
-                    lbl = str(t['label'])
-                    cx = round((tx + tw / 2) / scale, 2)
-                    cy = round(((ty - 10) if caption_pos == 'top' else (ty + th + 28)) / scale, 2)
-                    txt_el = ET.SubElement(root, '{' + SVG + '}text', {
-                        'x': str(cx), 'y': str(cy), 'fill': 'black', 'font-size': '12',
-                        'font-family': SVG_FONT_FAMILY, 'text-anchor': 'middle',
-                    })
-                    txt_el.text = lbl
-            output_svg.parent.mkdir(parents=True, exist_ok=True)
-            with output_svg.open('xb') as stream:
-                created.append(output_svg)
-                stream.write(ET.tostring(root, encoding='utf-8', xml_declaration=True))
-            safe_svg(output_svg)
-            result['svg_sha256'] = sha256(output_svg)
+                    grp.append(_prefix_svg_ids(child, sid))
+            for idx_cap, (t, cx_box, cy_box, cw_box, tx, ty) in enumerate(caption_placements):
+                lbl = str(t['label'])
+                cx = round((tx + t['w'] / 2) / scale, 2)
+                cy = round(((ty - 10) if caption_pos == 'top' else (ty + t['h'] + 28)) / scale, 2)
+                cap_el = {'id': f'caption_{idx_cap}', 'kind': 'label', 'at': [cx, cy], 'size': 12,
+                          'anchor': 'middle', 'text': lbl}
+                laid = layout_label(cap_el, font_path, 4)
+                font_fallback |= laid['fallback']
+                _append_svg_label(root, cap_el, laid, 4, outline_text=outline_text, elem_id=f'caption__{t["subfigure_id"]}')
+            if group_caption:
+                gcap_el = {'id': 'group_caption', 'kind': 'label',
+                           'at': [round(svg_w / 2, 2), round(svg_h - max(4.0, padding_px / scale * 0.4), 2)],
+                           'size': 13, 'anchor': 'middle', 'text': group_caption, 'style': 'upright'}
+                glaid = layout_label(gcap_el, font_path, 4)
+                font_fallback |= glaid['fallback']
+                _append_svg_label(root, gcap_el, glaid, 4, outline_text=outline_text, elem_id='group_caption')
+            out_svg_p.parent.mkdir(parents=True, exist_ok=True)
+            svg_bytes = ET.tostring(root, encoding='utf-8', xml_declaration=True)
+            safe_svg_bytes(svg_bytes)
+            with out_svg_p.open('xb') as stream:
+                created.append(out_svg_p)
+                stream.write(svg_bytes)
+            result['svg_sha256'] = sha256(out_svg_p)
     except Exception:
         for path in created:
             path.unlink(missing_ok=True)
         raise
+    if font_fallback:
+        result['font_fallback'] = True
     return result
 
 
@@ -847,3 +1208,32 @@ def verify_unchanged_regions(old_png, old_regions, new_png, new_regions, untouch
                 raise ValueError(f'未修改分区 {sid} 的像素内容在局部返修后发生变化')
     return True
 
+
+def verify_unchanged_svg_regions(old_svg, old_regions_svg, new_svg, new_regions_svg, untouched_ids):
+    """Verify untouched subfigure <g> subtrees and dimensions in pure-SVG local repair."""
+    def _groups(svg_path):
+        root = ET.fromstring(Path(svg_path).read_bytes())
+        found = {}
+        for el in root.iter('{' + SVG + '}g'):
+            sid = el.get('data-subfigure-id')
+            if sid:
+                found[sid] = el
+        return found
+
+    old_groups = _groups(old_svg)
+    new_groups = _groups(new_svg)
+    for sid in untouched_ids:
+        if sid not in old_groups or sid not in new_groups:
+            raise ValueError(f'局部返修对比缺少未修改 SVG 分区 {sid}')
+        if old_regions_svg and new_regions_svg:
+            if sid not in old_regions_svg or sid not in new_regions_svg:
+                raise ValueError(f'局部返修对比缺少未修改 SVG 分区 {sid} 的区域信息')
+            if old_regions_svg[sid][2:] != new_regions_svg[sid][2:]:
+                raise ValueError(f'未修改 SVG 分区 {sid} 尺寸发生变化')
+        og = deepcopy(old_groups[sid])
+        ng = deepcopy(new_groups[sid])
+        og.attrib.pop('transform', None)
+        ng.attrib.pop('transform', None)
+        if ET.tostring(og, encoding='utf-8') != ET.tostring(ng, encoding='utf-8'):
+            raise ValueError(f'未修改 SVG 分区 {sid} 的矢量几何内容在局部返修后发生变化')
+    return True
