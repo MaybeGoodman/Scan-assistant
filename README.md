@@ -62,7 +62,7 @@ Codex 中上传图片后输入：
 
 ## 更新
 
-Codex：已从此 GitHub 来源安装的用户先运行 `codex plugin marketplace upgrade scan-assistant` 刷新来源，再在插件目录更新或重新安装“图片印刷体提取”，并开启新任务。当前候选版本为 `1.4.0`（纯矢量 SVG 默认交付与 `fonttools` 字形轮廓化、Word 真矢量嵌入、初中物理高频组件升级与 S01–S05 回归样卷；保持 `1.3.0` 基线零回归），各版本行为差异见 [更新记录](CHANGELOG.md)。
+Codex：已从此 GitHub 来源安装的用户先运行 `codex plugin marketplace upgrade scan-assistant` 刷新来源，再在插件目录更新或重新安装“图片印刷体提取”，并开启新任务。当前候选版本为 `1.4.1`（纯矢量 SVG 默认交付与 `fonttools` 字形轮廓化、Word 按 `asvg:svgBlip` 标准结构真矢量嵌入、图组 PNG 与 SVG 同源、印刷净空/器材防穿插校验、初中物理高频组件与 S01–S05 回归样卷；保持 `1.3.0` 基线零回归），各版本行为差异见 [更新记录](CHANGELOG.md)。
 
 Claude：添加市场时开启“自动同步”即可随仓库更新；Claude Code 用户运行 `claude plugin marketplace update scan-assistant` 后重新安装或更新插件。
 

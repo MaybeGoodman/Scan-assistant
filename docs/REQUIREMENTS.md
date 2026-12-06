@@ -1164,7 +1164,7 @@ Word 输出时：
 
 - 插入对应正文位置；
 - 尽量保持原始题目—插图关系；
-- 1.4.0 默认以 OOXML `word/media/*.svg` 真矢量图片（`<a:blip r:embed>` + `image/svg+xml`）按 `100 scene units = 1 inch` 等比例缩放嵌入（不额外写入位图 PNG；历史 1.3.0 台账及显式 `png` 模式保持 PNG 嵌入）；
+- 自 1.4.1 起按 [MS-ODRAWXML] 2.2.3.26 嵌入真矢量图片：主 `<a:blip r:embed>` 指向仅在组装 `.docx` 包时于内存生成、写入 `word/media/` 的 PNG 回退部件，`<a:blip>/<a:extLst>/<a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}">/<asvg:svgBlip r:embed>` 指向已验收的 `word/media/*.svg`（`image/svg+xml`），按 `100 scene units = 1 inch` 等比例缩放；磁盘与任何交付目录不产生重绘 PNG。SVG 不得直接挂在主 `<a:blip>` 上；历史 1.3.0 台账及显式 `png` 模式保持 PNG 嵌入；
 - 不超过正文宽度；
 - 默认可居中；
 - 不破坏现有 Word 排版规则。
@@ -2016,6 +2016,18 @@ A（或：重绘）
 
 - 默认重绘交付格式升级为 `--image-format svg`（仅用户明确点名 PNG / 位图 / 双格式时切换 `png` 或 `both`；单纯说导出 Word、高清、打印、下载保持 `svg` 默认）。非交付宿主审阅 PNG 隔离在 `<run_id>-work/review-previews/`，永不混入 `<run_id>-images/`、`figures/`、`--format images`、Word 包或交付清单；支持 `pipeline.py export-format --to-format {svg|png|both}` 从已审核场景确定性导出补充格式。
 - 交付 SVG 默认经 `fonttools` 将混排中英文按字形转为矢量 `<path>` 轮廓（内部与 `block.redraw.verified_labels` 保留文本语义供返修与学生版防泄漏审计）；显式 PNG 使用 3 倍超采样（`LANCZOS`/`BOX`）与纯中性灰平滑抗锯齿（严格 `R == G == B`）。
-- Word 导出默认通过 OOXML `word/media/*.svg`（`image/svg+xml`）真矢量嵌入并在 MS Word `16.0.20625.20142` 实测矢量 PDF 输出与保存重开完整度；`docx_audit.py` 扩展支持 `<a:blip>`（`.svg`）与 `<asvg:svgBlip>` 安全、`viewBox` 宽高比及 `--against` SVG 哈希一致性校验；历史无 `image_format` 的 `1.3.0` JSON 维持原 PNG 嵌入与 `replay_1_3.py` 10 页像素零差异。
+- Word 导出默认通过 OOXML 真矢量嵌入（1.4.1 起改为 `asvg:svgBlip` 标准结构，见第 40 节）；`docx_audit.py` 扩展支持 `<a:blip>`（`.svg`）与 `<asvg:svgBlip>` 安全、`viewBox` 宽高比及 `--against` SVG 哈希一致性校验；历史无 `image_format` 的 `1.3.0` JSON 维持原 PNG 嵌入与 `replay_1_3.py` 10 页像素零差异。
 - `figure_components.py` 升级至 `1.4.0`：精修双量程 `meter_dial`、无重字斑 `phys_meter`、双节竖置干电池与三节蓄电池 `phys_battery`、绝缘底座防短接 `phys_knife_switch`、防撞 `phys_lamp_holder`、带尖嘴/水纹/双孔防蒸盖与水蒸气的 `beaker`、酒精灯与铁架台对齐及 `templates`/`instance` 装置复用，新增 `route='curve'` 实物平滑贝塞尔导线与共端出线分叉、断口/灯泡禁区、标注-线条几何碰撞及 `< 0.5 * min_division` 仪表读数严格容差拦截。
 - 同类题生成器 `variants.py` 同步支持纯矢量 `.svg` 配图核验、`svg_frozen` 冻结及 Word 真矢量交付；并沉淀 S01–S05 基准测试夹具清单与纯矢量样卷 `samples/v1_4_redraw/`。
+
+## 1.4.1 规范符合性修正
+
+对照《Scan-assistant 高质量教学线稿重绘开发说明书（修订补充版）》复核 1.4.0 后的修正，均为当前有效要求：
+
+- **Word 矢量结构**：见第 40 节，主 `<a:blip>` 为包内 PNG 回退，SVG 经 `asvg:svgBlip` 扩展挂载；`docx_audit.py` 将裸 SVG 主 blip、扩展位置或 URI 错误、`viewBox` 与显示比例偏差 ≥ 0.5%、回退图比例不符判为问题；学生版答案泄漏审计在 `export_docx.py` 与 `docx_audit.py --against` 中均覆盖轮廓化 SVG 的 `verified_labels`（含带上下标的 `runs` 标注）。
+- **同源（Q01）**：图组的 SVG 与全部光栅（显式 PNG、内部审阅预览、`export-format` 补导）均由同一矢量合成树生成，PNG 为该树的确定性栅格化（`svg_raster.py`），标题位置与字号不再分叉；PNG 模式的图组以私有工作目录中的内部 SVG 为源，不进入交付目录。组合 PNG 每场景单位取整数像素且宽度 ≥ 1772 px（150 mm @ 300 dpi），单幅 PNG 宽度 ≥ 945 px（80 mm @ 300 dpi），dpi 元数据保持 100 场景单位 = 1 英寸。局部返修对未改子图以 SVG 子树校验不变性，像素比例相同时再校验像素。`export-format` 先核对重新展开的结果与已验收 SVG/PNG 哈希一致，否则拒绝补导，补导 PNG 同时执行黑白校验。
+- **印刷可读性（4.1）**：按等效纸面宽度（工作流：单幅 80 mm；图组子图按列数分摊 150 mm；可由 `target_width_mm` 指定）检查主标注 ≥ 1.8 mm、上下标及标记 `small` 的表盘/刻度小字 ≥ 1.3 mm、最细线条 ≥ 0.12 mm；标注字形与其他标注、导线、曲线、轮廓线、接线柱之间净空 ≥ 0.25 × 字号（以字形实际墨迹外框计）。组件自带文字对本组件固定轮廓只需不接触，但对随读数移动的指针（标注 `avoid_needle`，如电表中央单位）及其他器材、导线仍须满足完整净空。
+- **器材几何（4.2-5）**：`iron_stand` 以 x = 0 为装置轴同轴装配（铁圈、石棉网、烧杯、酒精灯、挂钩、铁夹居中，立杆 `rod_x` 默认 -58、高度 `rod_top` 可调），新增器材防穿插校验：立杆/支臂不得穿入烧杯、酒精灯、石棉网、试管主体；酒精灯外焰不得穿入上方石棉网或铁圈；酒精灯不得沉入底座；烧杯不得沉入石棉网。`monotonic_radius` 气泡须完整位于液面以下。`beaker.lid.holes` 支持多孔（`kind: thermometer` 为温度计穿孔）。
+- **拓扑校验（R03.2）**：途经无关端子判定距离 2.5；共端导线在距端子 6 单位处夹角 < 12° 且轨迹重合 ≥ 15% 时拒绝，重合 ≥ 35% 一律拒绝；禁区新增灯座底座与电表视窗，并对导线路径加密采样后判定；仪表量程与接入端子一致性同时读取 `wired_terminals` 与 `terminal_connections`。
+- **组件**：`meter_dial` 默认 `range_placement: auto`（大量程外圈、小量程内圈）、单位字母置于转轴下方、可调内圈刻度数半径与字号；`phys_meter` 单位字母移至转轴下方，接线柱名称置于接线柱上方面板内；`phys_battery` 新增 `vertical_series`（竖置干电池均正极帽朝上、前一节底部跨接后一节正极帽）；电池与表头负号使用 U+2212。组件模板版本 `1.4.1`。
+- **回归门禁**：`replay_1_3.py --source-pdf` 恢复为必填并核对样卷 PDF 哈希。

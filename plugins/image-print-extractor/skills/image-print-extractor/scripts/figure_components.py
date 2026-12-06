@@ -39,7 +39,7 @@ PHYSICAL_ELECTRICAL_TYPES = {
     'phys_lamp_holder', 'phys_battery', 'phys_resistor', 'binding_post',
 }
 JUNCTION_KEYS = {'id', 'kind', 'at', 'object_id', 'radius'}
-COMPONENT_TEMPLATE_VERSION = '1.4.0'
+COMPONENT_TEMPLATE_VERSION = '1.4.1'
 
 
 def num(value, what):
@@ -85,13 +85,14 @@ class Parts:
             fields['fill'] = fill
         self.add(name, 'circle', **fields)
 
-    def text(self, name, at, value, size=15, anchor='middle', centre=True, style=None):
+    def text(self, name, at, value, size=15, anchor='middle', centre=True, style=None, **extra):
         """Fixed component text. With centre=True, at is the visual centre and the baseline is placed
         below it after rotation, so letters stay centred and upright in rotated components.
         style: 'upright' / 'italic', or None for the automatic convention (letters italic, digits upright)."""
         fields = dict(at=list(at), size=size, anchor=anchor, symbol=True, baseline=size * .35 if centre else 0)
         if style:
             fields['style'] = style
+        fields.update(extra)
         self.add(name, 'label', **fields, **runs_of(value, name))
 
 
@@ -237,19 +238,28 @@ def c_meter_dial(p, q):
     def fmt(value):
         return str(int(value)) if float(value).is_integer() else f'{value:g}'
 
-    placement = q.get('range_placement', 'outer_first')
-    if placement not in {'outer_first', 'inner_first'}:
-        raise ValueError('meter_dial.range_placement 只能为 outer_first 或 inner_first')
+    placement = q.get('range_placement', 'auto')
+    if placement not in {'auto', 'outer_first', 'inner_first'}:
+        raise ValueError('meter_dial.range_placement 只能为 auto、outer_first 或 inner_first')
+    if placement == 'auto':
+        # Textbook convention: the larger range sits outside (above) the arc, the smaller one inside.
+        spans = [num(h, 'range') - num(l, 'range') for l, h in ranges]
+        outer_index = spans.index(max(spans)) if len(ranges) == 2 else 0
+    else:
+        outer_index = 0 if placement == 'outer_first' else 1
     for index, (low, high) in enumerate(ranges):
+        inner_offset = num(q.get('inner_label_offset', 14), 'meter_dial.inner_label_offset')
+        label_size = num(q.get('scale_label_size', 11), 'meter_dial.scale_label_size')
+        if not 8 <= inner_offset <= 24 or not 8 <= label_size <= 14:
+            raise ValueError('meter_dial.inner_label_offset 应在 8–24，scale_label_size 应在 8–14 之间')
         if len(ranges) == 1:
             r = radius + 20
-        elif placement == 'outer_first':
-            r = radius + 21 if index == 0 else radius - 14
         else:
-            r = radius - 14 if index == 0 else radius + 21
+            r = radius + 21 if index == outer_index else radius - inner_offset
         for k in range(major + 1):
             angle = a0 + (a1 - a0) * k / major
-            p.text(f'value{index}_{k}', polar(r, angle), fmt(low + (high - low) * k / major), 11, style='upright')
+            p.text(f'value{index}_{k}', polar(r, angle), fmt(low + (high - low) * k / major), label_size,
+                   style='upright', small=True)
 
     if 'needle' in q or 'needle_index' in q:
         which = q.get('needle_range', 0)
@@ -278,7 +288,8 @@ def c_meter_dial(p, q):
 
     unit = q.get('unit')
     if unit is not None:
-        p.text('unit', (0, -16), unit, 13, style='upright')
+        # Below the pivot: the needle only sweeps the upper sector, so the unit letter is never crossed.
+        p.text('unit', (0, 11), unit, 13, style='upright', avoid_needle=True)
     names = q.get('terminals', [])
     if (not isinstance(names, list) or len(names) > 4 or len(set(names)) != len(names)
             or any(not isinstance(n, str) or not n for n in names)):
@@ -288,13 +299,18 @@ def c_meter_dial(p, q):
         raise ValueError('meter_dial.wired_terminals 必须全部属于 meter_dial.terminals')
     for k, name in enumerate(names):
         x = 0 if len(names) == 1 else -40 + 80 * k / (len(names) - 1)
-        _post(p, f'post{k}', (x, 20))
-        p.text(f'post{k}_name', (x, 34), name, 11, style='upright')
-        p.terminals[name] = (x, 23)
+        _post(p, f'post{k}', (x, 30))
+        p.text(f'post{k}_name', (x, 44), display_terminal(name), 11, style='upright')
+        p.terminals[name] = (x, 30)
         if name in wired:
-            dx = -10 if x < 0 else (10 if x > 0 else 12)
-            p.add(f'lead_{k}', 'curve', points=[[x, 23], [x + dx * 0.5, 30], [x + dx, 39], [x + dx * 1.2, 47]],
+            dx = -12 if x <= 0 else 12
+            p.add(f'lead_{k}', 'curve', points=[[x, 30], [x + dx * 0.4, 24], [x + dx, 24], [x + dx * 1.3, 34]],
                   stroke_width=1.4)
+
+
+def display_terminal(name):
+    """Printed text for a terminal name: a bare minus uses the true minus sign U+2212."""
+    return '\u2212' if name in {'-', '\u2212'} else name
 
 
 def liquid_level(q, what):
@@ -329,9 +345,20 @@ def c_beaker(p, q):
     lid = q.get('lid')
     if lid:
         p.add('lid', 'rect', at=[-33, -42], width=66, height=4, fill='white', stroke_width=1.4)
+        holes = list(lid.get('holes', [])) if isinstance(lid, dict) else []
         if isinstance(lid, dict) and lid.get('vent_x') is not None:
-            vx = num(lid['vent_x'], 'beaker.lid.vent_x')
-            p.circle('lid_vent', (vx, -40), 1.8, fill='white', width=1.0)
+            holes.append({'x': lid['vent_x']})
+        if not isinstance(holes, list):
+            raise ValueError('beaker.lid.holes 应为孔位列表')
+        for idx_h, hole in enumerate(holes):
+            spec = hole if isinstance(hole, dict) else {'x': hole}
+            hx = num(spec.get('x'), 'beaker.lid.holes.x')
+            if not -28 <= hx <= 28:
+                raise ValueError('beaker.lid.holes.x 应在 -28–28 之间')
+            if spec.get('kind') == 'thermometer':
+                continue  # the thermometer tube itself fills this hole
+            name = 'lid_vent' if idx_h == 0 and len(holes) == 1 else f'lid_hole{idx_h}'
+            p.circle(name, (hx, -40), num(spec.get('r', 1.8), 'beaker.lid.holes.r'), fill='white', width=1.0)
         if isinstance(lid, dict) and lid.get('steam'):
             for idx_s, sx in enumerate((-16, 14)):
                 p.add(f'steam{idx_s}', 'curve',
@@ -400,40 +427,61 @@ def c_alcohol_lamp(p, q):
 
 
 def c_iron_stand(p, q):
-    base_w = num(q.get('base_width', 90), 'iron_stand.base_width')
-    p.add('base', 'rect', at=[-45, 52], width=base_w, height=10, stroke_width=1.5)
-    p.line('rod', (-25, 52), (-25, -70), width=2)
+    """Iron stand assembled coaxially: x = 0 is the apparatus axis (ring, net, beaker, lamp, hanger, clamp).
+
+    The rod stands at rod_x (default -58), clear of a 70-wide asbestos net, a spouted beaker and the lamp,
+    so supports never pierce the vessels. The base (default 110 wide) spans the rod foot and the lamp
+    position; base_top (y = 52) is where the alcohol lamp's bottom rests.
+    """
+    base_w = num(q.get('base_width', 110), 'iron_stand.base_width')
+    rod_x = num(q.get('rod_x', -58), 'iron_stand.rod_x')
+    if not -90 <= rod_x <= -40:
+        raise ValueError('iron_stand.rod_x 应在 -90–-40 之间（立杆须位于器材外侧）')
+    base_x = rod_x - 12
+    if base_x + base_w < 34:
+        raise ValueError('iron_stand.base_width 太小：底座需覆盖立杆与酒精灯（至少到 x=34）')
+    rod_top = num(q.get('rod_top', -70), 'iron_stand.rod_top')
+    if not -200 <= rod_top <= -40:
+        raise ValueError('iron_stand.rod_top 应在 -200–-40 之间')
+    p.add('base', 'rect', at=[base_x, 52], width=base_w, height=10, stroke_width=1.5)
+    p.line('rod', (rod_x, 52), (rod_x, rod_top), width=2)
     for key, name in (('clamp_y', 'clamp'), ('clamp2_y', 'clamp2'), ('ring_y', 'ring'), ('shelf_y', 'shelf')):
         if key not in q:
             continue
         y = num(q[key], f'iron_stand.{key}')
-        if not -68 <= y <= 48:
-            raise ValueError(f'iron_stand.{key} 应在 -68–48 之间')
+        if not rod_top + 2 <= y <= 48:
+            raise ValueError(f'iron_stand.{key} 应在立杆范围内（{rod_top + 2:g}–48）')
         if name in {'clamp', 'clamp2'}:
-            arm_x = 12 if name == 'clamp' else 32
-            p.line(f'{name}_arm', (-25, y), (arm_x, y))
-            p.add(f'{name}_jaw', 'rect', at=[arm_x, y - 5], width=8, height=10, stroke_width=1.5)
-            p.terminals[name] = (arm_x + 4, y)
+            jaw_x = num(q.get(f'{name}_x', 0 if name == 'clamp' else 20), f'iron_stand.{name}_x')
+            p.circle(f'{name}_boss', (rod_x, y), 2.4, fill='black', width=1.0)
+            p.line(f'{name}_arm', (rod_x, y), (jaw_x - 5, y), width=1.6)
+            p.line(f'{name}_jaw_top', (jaw_x - 5, y - 3), (jaw_x + 5, y - 3), width=1.4)
+            p.line(f'{name}_jaw_bottom', (jaw_x - 5, y + 3), (jaw_x + 5, y + 3), width=1.4)
+            p.terminals[name] = (jaw_x, y)
         elif name == 'ring':
-            rx = num(q.get('ring_rx', 20), 'iron_stand.ring_rx')
-            p.line('ring_arm', (-25, y), (20 - rx, y))
-            p.add('ring', 'ellipse', center=[20, y], rx=rx, ry=4, stroke_width=1.5)
-            p.terminals['ring'] = (20, y)
+            rx = num(q.get('ring_rx', 36), 'iron_stand.ring_rx')
+            if not 20 <= rx <= -rod_x - 6:
+                raise ValueError('iron_stand.ring_rx 应不小于 20，且铁圈不能碰到立杆')
+            p.circle('ring_boss', (rod_x, y), 2.4, fill='black', width=1.0)
+            p.line('ring_arm', (rod_x, y), (-rx, y), width=1.6)
+            p.add('ring', 'ellipse', center=[0, y], rx=rx, ry=4, stroke_width=1.5)
+            p.terminals['ring'] = (0, y - 4)
         else:
-            # Clean side-view support bracket + asbestos shelf (no intersecting ellipse ring)
-            p.circle('shelf_boss', (-25, y), 2.5, fill='black', width=1.0)
-            p.line('shelf_arm', (-25, y), (56, y), width=1.6)
-            p.add('shelf_plate', 'rect', at=[-14, y - 4], width=68, height=4, fill='white', stroke_width=1.3)
-            p.terminals['shelf'] = (20, y - 4)
+            p.circle('shelf_boss', (rod_x, y), 2.5, fill='black', width=1.0)
+            p.line('shelf_arm', (rod_x, y), (-36, y), width=1.6)
+            p.add('shelf_plate', 'rect', at=[-36, y - 4], width=72, height=4, fill='white', stroke_width=1.3)
+            p.terminals['shelf'] = (0, y - 4)
     if q.get('hanger'):
         hcfg = q['hanger'] if isinstance(q['hanger'], dict) else {}
-        hy = num(hcfg.get('y', -66), 'iron_stand.hanger.y')
-        hx = num(hcfg.get('x', 20), 'iron_stand.hanger.x')
-        p.circle('hanger_boss', (-25, hy), 2.4, fill='black', width=1.0)
-        p.line('hanger_arm', (-25, hy), (hx + 12, hy), width=1.6)
+        hy = num(hcfg.get('y', rod_top + 4), 'iron_stand.hanger.y')
+        hx = num(hcfg.get('x', 0), 'iron_stand.hanger.x')
+        if not rod_top + 2 <= hy <= 48:
+            raise ValueError('iron_stand.hanger.y 应在立杆范围内')
+        p.circle('hanger_boss', (rod_x, hy), 2.4, fill='black', width=1.0)
+        p.line('hanger_arm', (rod_x, hy), (hx + 8, hy), width=1.6)
         p.line('hanger_hook', (hx, hy), (hx, hy + 6), width=1.2)
         p.terminals['hanger'] = (hx, hy + 6)
-    p.terminals.update(base=(0, 62), top=(-25, -70))
+    p.terminals.update(base=(0, 62), base_top=(0, 52), top=(rod_x, rod_top))
 
 
 def c_thermometer(p, q):
@@ -557,9 +605,10 @@ def c_phys_meter(p, q):
     # Sloped desk-meter casing
     p.add('casing', 'polygon', points=[[-34, -36], [34, -36], [38, 12], [-38, 12]], stroke_width=1.5)
     p.add('panel', 'polygon', points=[[-38, 12], [38, 12], [44, 34], [-44, 34]], stroke_width=1.5)
-    p.add('window', 'rect', at=[-28, -30], width=56, height=36, stroke_width=1.1)
-    # Dial arc & ticks
-    cx, cy, r = 0.0, 4.0, 24.0
+    p.add('window', 'rect', at=[-28, -30], width=56, height=38, stroke_width=1.1)
+    p.meta['keepout_polygons'] = [[[-28, -30], [28, -30], [28, 8], [-28, 8]]]
+    # Dial arc & ticks (pivot raised so the letter sits below it, outside the needle sweep)
+    cx, cy, r = 0.0, -6.0, 19.0
     a0, a1 = 215.0, 325.0
     p.add('scale', 'arc', center=[cx, cy], rx=r, ry=r, start=a0, end=a1, stroke_width=1.1)
     major = q.get('major_ticks', 3)
@@ -572,11 +621,11 @@ def c_phys_meter(p, q):
         ang = a0 + (a1 - a0) * i / divs
         is_major = (i % minor == 0)
         is_mid = (bool(mid_ticks) and minor >= 2 and minor % 2 == 0 and i % minor == minor // 2)
-        tick_len = 5.0 if is_major else (3.8 if is_mid else 2.5)
+        tick_len = 4.5 if is_major else (3.4 if is_mid else 2.3)
         p0 = polar(r, ang)
         p1 = polar(r + tick_len, ang)
         p.line(f'tick{i}', (cx + p0[0], cy + p0[1]), (cx + p1[0], cy + p1[1]),
-               width=1.0 if is_major else (0.85 if is_mid else 0.65))
+               width=1.0 if is_major else (0.85 if is_mid else 0.7))
     ranges = q.get('ranges', [])
     if ranges:
         if (not isinstance(ranges, list) or not 1 <= len(ranges) <= 2
@@ -584,13 +633,14 @@ def c_phys_meter(p, q):
             raise ValueError('phys_meter.ranges 应为 1–2 组 [最小, 最大]')
         if q.get('show_scale_numbers', False):
             for idx, (lo, hi) in enumerate(ranges):
-                rr = r + 9.5 if idx == 0 else r - 7.5
+                rr = r + 8.5 if idx == 0 else r - 6.5
                 for k in range(major + 1):
                     ang = a0 + (a1 - a0) * k / major
                     pt_lbl = polar(rr, ang)
                     val = lo + (hi - lo) * k / major
                     txt = str(int(val)) if float(val).is_integer() else f'{val:g}'
-                    p.text(f'val{idx}_{k}', (cx + pt_lbl[0], cy + pt_lbl[1]), txt, 8, 'middle', style='upright')
+                    p.text(f'val{idx}_{k}', (cx + pt_lbl[0], cy + pt_lbl[1]), txt, 8, 'middle', style='upright',
+                           small=True)
     # Needle
     if 'needle' in q:
         which = q.get('needle_range', 0)
@@ -614,7 +664,7 @@ def c_phys_meter(p, q):
     p.line('needle', (cx, cy), (cx + tip[0], cy + tip[1]), width=1.2)
     p.circle('pivot', (cx, cy), 2.0, fill='black', width=0.8)
     # Meter letter centered cleanly in window
-    p.text('letter', (0, -7), kind, 13, 'middle', style='upright')
+    p.text('letter', (0, 2.6), kind, 10, 'middle', style='upright', avoid_needle=True)
     # Binding posts
     names = q.get('terminals', ['-', 'pos1', 'pos2'])
     if (not isinstance(names, list) or not 2 <= len(names) <= 4 or len(set(names)) != len(names)
@@ -624,8 +674,8 @@ def c_phys_meter(p, q):
         x = -26.0 + 52.0 * k / (len(names) - 1)
         # Only print explicit short labels like '-', '0.6', '3', '15', '+'; generic 'pos1'/'pos2' stay unmarked
         lbl = None if name.startswith('pos') else name
-        _post(p, f'post{k}', (x, 22.0), lbl, label_dy=10)
-        p.terminals[name] = (x, 22.0)
+        _post(p, f'post{k}', (x, 26.0), display_terminal(lbl) if lbl else None, label_dy=-9)
+        p.terminals[name] = (x, 26.0)
 
 
 def c_phys_knife_switch(p, q):
@@ -738,6 +788,8 @@ def c_phys_lamp_holder(p, q):
     if q.get('label'):
         p.text('lbl', (0, 31), q['label'], 11, 'middle')
     p.meta['keepout_circles'] = [[0.0, -17.0, 12.5]]
+    p.meta['keepout_polygons'] = [[[round(26 * math.cos(2 * math.pi * k / 24), 3),
+                                    round(14 + 9 * math.sin(2 * math.pi * k / 24), 3)] for k in range(24)]]
     p.terminals.update(a=(-19, 14), b=(19, 14))
 
 
@@ -750,11 +802,39 @@ def c_phys_battery(p, q):
     if positive not in {'a', 'b'}:
         raise ValueError('phys_battery.positive 只能为 a 或 b')
     arrangement = q.get('arrangement', 'horizontal')
-    if arrangement not in {'horizontal', 'vertical_parallel'}:
-        raise ValueError('phys_battery.arrangement 只能为 horizontal 或 vertical_parallel')
+    if arrangement not in {'horizontal', 'vertical_parallel', 'vertical_series'}:
+        raise ValueError('phys_battery.arrangement 只能为 horizontal、vertical_parallel 或 vertical_series')
     style = q.get('style', 'box')
     if style not in {'box', 'cells', 'accumulator'}:
         raise ValueError('phys_battery.style 只能为 box、cells 或 accumulator')
+
+    if arrangement == 'vertical_series':
+        # Upright dry cells all positive-cap-up; each cell's bottom (−) is jumped to the next cell's cap (+).
+        cw, ch, gap = 20.0, 36.0, 14.0
+        total_w = cells * cw + (cells - 1) * gap
+        left = -total_w / 2
+        xcs = [left + k * (cw + gap) + cw / 2 for k in range(cells)]
+        for k, xc in enumerate(xcs):
+            x0 = xc - cw / 2
+            p.add(f'cell{k}', 'rect', at=[round(x0, 4), -ch / 2], width=cw, height=ch, fill='white', stroke_width=1.4)
+            p.add(f'top{k}', 'ellipse', center=[round(xc, 4), -ch / 2], rx=cw / 2, ry=3.5, fill='white',
+                  stroke_width=1.2)
+            p.add(f'cap{k}', 'rect', at=[round(xc - 3.5, 4), round(-ch / 2 - 4, 4)],
+                  width=7, height=4, fill='black', stroke_width=0.8)
+            p.text(f'plus{k}', (round(xc, 4), -7), '+', 10, 'middle', style='upright')
+            p.text(f'minus{k}', (round(xc, 4), 9), '\u2212', 10, 'middle', style='upright')
+            if k < cells - 1:
+                nx = xcs[k + 1]
+                gx = xc + cw / 2 + gap / 2
+                p.add(f'link{k}', 'curve', points=[
+                    [round(xc, 4), ch / 2], [round(xc, 4), ch / 2 + 9], [round(gx, 4), ch / 2 + 9], [round(gx, 4), 0],
+                    [round(gx, 4), -ch / 2 - 13], [round(nx, 4), -ch / 2 - 13], [round(nx, 4), -ch / 2 - 4]],
+                    stroke_width=1.3)
+        pos = (round(xcs[0], 4), round(-ch / 2 - 4, 4))
+        neg = (round(xcs[-1], 4), ch / 2)
+        pa, pb = (pos, neg) if positive == 'a' else (neg, pos)
+        p.terminals.update(a=pa, b=pb, pos=pos, neg=neg)
+        return
 
     if arrangement == 'vertical_parallel':
         cw, ch, gap = 20.0, 36.0, 12.0
@@ -772,7 +852,7 @@ def c_phys_battery(p, q):
                       width=7, height=4, fill='black', stroke_width=0.8)
                 p.text(f'plus{k}', (round(xc, 4), -6), '+', 10, 'middle', style='upright')
             else:
-                p.text(f'minus{k}', (round(xc, 4), -6), '-', 10, 'middle', style='upright')
+                p.text(f'minus{k}', (round(xc, 4), -6), '\u2212', 10, 'middle', style='upright')
             if k < cells - 1:
                 next_xc = x0 + cw + gap + cw / 2
                 if is_top_pos:
@@ -809,8 +889,8 @@ def c_phys_battery(p, q):
         pb = (round(left + total_w - 6, 4), round(-ch / 2 - 4, 4))
         _post(p, 'post_a', pa)
         _post(p, 'post_b', pb)
-        p.text('lbl_a', (pa[0] - 11, pa[1] - 4), '+' if positive == 'a' else '-', 11, 'middle', style='upright')
-        p.text('lbl_b', (pb[0] + 11, pb[1] - 4), '-' if positive == 'a' else '+', 11, 'middle', style='upright')
+        p.text('lbl_a', (pa[0] - 11, pa[1] - 4), '+' if positive == 'a' else '\u2212', 11, 'middle', style='upright')
+        p.text('lbl_b', (pb[0] + 11, pb[1] - 4), '\u2212' if positive == 'a' else '+', 11, 'middle', style='upright')
         p.terminals.update(a=pa, b=pb, pos=pa if positive == 'a' else pb, neg=pb if positive == 'a' else pa)
         return
 
@@ -827,10 +907,10 @@ def c_phys_battery(p, q):
         if positive == 'a':
             p.add(f'cap{k}', 'rect', at=[round(x0 - 3, 4), -4], width=3, height=8, fill='black', stroke_width=0.8)
             p.text(f'plus{k}', (round(x0 + 7, 4), 0), '+', 10, 'middle', style='upright')
-            p.text(f'minus{k}', (round(x1 - 7, 4), 0), '-', 10, 'middle', style='upright')
+            p.text(f'minus{k}', (round(x1 - 7, 4), 0), '\u2212', 10, 'middle', style='upright')
         else:
             p.add(f'cap{k}', 'rect', at=[round(x1, 4), -4], width=3, height=8, fill='black', stroke_width=0.8)
-            p.text(f'minus{k}', (round(x0 + 7, 4), 0), '-', 10, 'middle', style='upright')
+            p.text(f'minus{k}', (round(x0 + 7, 4), 0), '\u2212', 10, 'middle', style='upright')
             p.text(f'plus{k}', (round(x1 - 7, 4), 0), '+', 10, 'middle', style='upright')
         if k > 0:
             p.line(f'link{k}', (round(x0 - gap, 4), 0), (round(x0, 4), 0), width=1.6)
@@ -913,14 +993,14 @@ def c_axes(p, q):
                         if pos > 0:
                             p.line(f'dx_tick{k}', (pos, 0), (pos, -4), width=1)
                             if grid:
-                                p.line(f'dx_grid{k}', (pos, 0), (pos, -plot_h), width=0.5, dash=[2, 2])
+                                p.line(f'dx_grid{k}', (pos, 0), (pos, -plot_h), width=0.7, dash=[2, 2])
                         p.text(f'dx_lbl{k}', (pos, 13), fmt_num(val), 10, 'middle', style='upright')
                         p.terminals[f'x:{fmt_num(val)}'] = (pos, 0)
                     else:
                         if pos > 0:
                             p.line(f'dy_tick{k}', (0, -pos), (4, -pos), width=1)
                             if grid:
-                                p.line(f'dy_grid{k}', (0, -pos), (plot_w, -pos), width=0.5, dash=[2, 2])
+                                p.line(f'dy_grid{k}', (0, -pos), (plot_w, -pos), width=0.7, dash=[2, 2])
                         p.text(f'dy_lbl{k}', (-6, -pos), fmt_num(val), 10, 'end', style='upright')
                         p.terminals[f'y:{fmt_num(val)}'] = (0, -pos)
             if minor_key in q:
@@ -970,12 +1050,14 @@ COMPONENTS = {
     'ammeter': (c_ammeter, {'subscript'}, ANY), 'voltmeter': (c_voltmeter, {'subscript'}, ANY),
     'motor': (c_motor, set(), ANY),
     'meter_dial': (c_meter_dial, {'ranges', 'major_ticks', 'minor_ticks', 'mid_ticks', 'needle', 'needle_index',
-                                  'needle_range', 'unit', 'terminals', 'wired_terminals', 'range_placement'}, FIXED),
+                                  'needle_range', 'unit', 'terminals', 'wired_terminals', 'range_placement',
+                                  'inner_label_offset', 'scale_label_size'}, FIXED),
     'beaker': (c_beaker, {'liquid', 'spout', 'water_ticks', 'lid'}, UPRIGHT),
     'test_tube': (c_test_tube, {'liquid', 'angle'}, UPRIGHT),
     'flask': (c_flask, {'liquid', 'stopper'}, UPRIGHT),
     'alcohol_lamp': (c_alcohol_lamp, {'lit', 'liquid', 'inner_flame', 'base'}, UPRIGHT),
-    'iron_stand': (c_iron_stand, {'clamp_y', 'clamp2_y', 'ring_y', 'ring_rx', 'shelf_y', 'hanger', 'base_width'}, UPRIGHT),
+    'iron_stand': (c_iron_stand, {'clamp_y', 'clamp2_y', 'clamp_x', 'clamp2_x', 'ring_y', 'ring_rx', 'shelf_y', 'hanger',
+                                  'base_width', 'rod_x', 'rod_top'}, UPRIGHT),
     'thermometer': (c_thermometer, {'min', 'max', 'major', 'value', 'labels'}, UPRIGHT),
     'clinical_thermometer': (c_clinical_thermometer, {'min', 'max', 'major', 'minor', 'value', 'labels', 'unit'}, FIXED),
     'asbestos_net': (c_asbestos_net, set(), UPRIGHT),
@@ -1121,6 +1203,9 @@ def _expand_component_with_meta(element, understanding_kinds, understanding_para
         meta['keepout_circles'] = [
             [*place.point([cx, cy]), round(cr * size, 4)] for cx, cy, cr in parts.meta['keepout_circles']
         ]
+    if 'keepout_polygons' in parts.meta:
+        meta['keepout_polygons'] = [{'component': cid, 'points': [list(place.point(v)) for v in poly]}
+                                    for poly in parts.meta['keepout_polygons']]
     return expanded, terminals, meta
 
 
@@ -1246,7 +1331,7 @@ def validate_terminal_connections(elements, anchors, understanding, *, keepouts=
         raise ValueError('understanding.terminal_connections 必须是端子对列表')
     from figure_drawing import samples
     tol = 1.5
-    pass_through_tol = 2.0
+    pass_through_tol = 2.5
     expected_pairs = []
     for item in expected_raw:
         if isinstance(item, dict):
@@ -1279,6 +1364,7 @@ def validate_terminal_connections(elements, anchors, understanding, *, keepouts=
     gap_boxes = keepouts.get('gap_boxes', [])
     keepout_circles = keepouts.get('circles', [])
     junction_coords = keepouts.get('junctions', [])
+    keepout_polys = keepouts.get('polygons', [])
 
     wire_elements = [e for e in elements if isinstance(e, dict) and 'connection' in e
                      and e.get('kind') in {'line', 'polyline', 'curve'}]
@@ -1304,8 +1390,8 @@ def validate_terminal_connections(elements, anchors, understanding, *, keepouts=
                     continue
                 if _point_to_segment_dist(pos, seg_a, seg_b) < pass_through_tol:
                     raise ValueError(f'导线 {wire["id"]} 路径误触无关端子 {name}，请改道避开')
-        # Keepout checks (skip points within 8 units of the wire's own terminal endpoints)
-        for p in pts:
+        # Keepout checks on a densified path (skip points within 8 units of the wire's own terminals)
+        for p in _densify(pts, 1.5):
             if math.dist(p, endpoint_coords[0]) <= 8.0 or math.dist(p, endpoint_coords[1]) <= 8.0:
                 continue
             for gx0, gy0, gx1, gy1 in gap_boxes:
@@ -1314,6 +1400,9 @@ def validate_terminal_connections(elements, anchors, understanding, *, keepouts=
             for cx, cy, cr in keepout_circles:
                 if math.hypot(p[0] - cx, p[1] - cy) < cr:
                     raise ValueError(f'导线 {wire["id"]} 穿过小灯泡玻璃泡禁区，请从外侧绕行')
+            for kp in keepout_polys:
+                if _point_in_polygon(p, [tuple(v) for v in kp['points']]):
+                    raise ValueError(f'导线 {wire["id"]} 穿过器材 {kp["component"]} 的主体禁区（灯座底座/电表视窗），请从外侧绕行')
         actual_pairs.append(tuple(sorted((a, b))))
         wire_records.append((wire, a, b, pts))
 
@@ -1324,14 +1413,22 @@ def validate_terminal_connections(elements, anchors, understanding, *, keepouts=
             w2, a2, b2, pts2 = wire_records[j]
             shared = {a1, b1} & {a2, b2}
             if shared:
-                # Check if non-endpoint region overlaps heavily (> 35% of shorter wire within 1.2 units)
+                # Requirements R03.2: at 6 units from the shared post the two wires must leave at >= 12°,
+                # or their sampled trajectories may overlap for < 15%; any >= 35% overlap is always rejected.
                 shorter, longer = (pts1, pts2) if len(pts1) <= len(pts2) else (pts2, pts1)
                 mid_pts = [p for p in shorter if all(math.dist(p, anchors[s]) > 6.0 for s in shared)]
+                ratio = 0.0
                 if len(mid_pts) >= 4:
                     close = sum(1 for p in mid_pts if any(_point_to_segment_dist(p, s0, s1) <= 1.2
                                                           for s0, s1 in zip(longer, longer[1:])))
-                    if close / len(mid_pts) > 0.35:
-                        raise ValueError(f'共端导线 {w1["id"]} 与 {w2["id"]} 重叠难以追踪，请分开路由')
+                    ratio = close / len(mid_pts)
+                for s_name in shared:
+                    angle = _departure_angle(pts1, pts2, anchors[s_name], 6.0)
+                    if angle is not None and angle < 12.0 and ratio >= 0.15:
+                        raise ValueError(f'共端导线 {w1["id"]} 与 {w2["id"]} 在端子 {s_name} 处出线夹角仅 {angle:.1f}°'
+                                         f'（需 ≥ 12°）且轨迹重合 {ratio:.0%}，请分开出线')
+                if ratio >= 0.35:
+                    raise ValueError(f'共端导线 {w1["id"]} 与 {w2["id"]} 重叠难以追踪，请分开路由')
             elif junction_coords:
                 for sa0, sa1 in zip(pts1, pts1[1:]):
                     for sb0, sb1 in zip(pts2, pts2[1:]):
@@ -1345,6 +1442,105 @@ def validate_terminal_connections(elements, anchors, understanding, *, keepouts=
         missing = [list(c) for c in expected_sorted if expected_sorted.count(c) > actual_sorted.count(c)]
         extra = [list(c) for c in actual_sorted if actual_sorted.count(c) > expected_sorted.count(c)]
         raise ValueError(f'端子级接线与原图理解不一致：缺少 {missing}，多出/接错 {extra}')
+
+
+def _densify(pts, step):
+    out = [tuple(pts[0])]
+    for a, b in zip(pts, pts[1:]):
+        n = max(1, math.ceil(math.dist(a, b) / step))
+        out.extend((a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(1, n + 1))
+    return out
+
+
+def _departure_angle(pts1, pts2, anchor, radius):
+    """Angle (degrees) between two wires where each first reaches `radius` from their shared anchor."""
+    def direction(pts):
+        seq = pts if math.dist(pts[0], anchor) <= math.dist(pts[-1], anchor) else list(reversed(pts))
+        for q in seq:
+            if math.dist(q, anchor) >= radius:
+                return (q[0] - anchor[0], q[1] - anchor[1])
+        return None
+    d1, d2 = direction(pts1), direction(pts2)
+    if d1 is None or d2 is None:
+        return None
+    cos = (d1[0] * d2[0] + d1[1] * d2[1]) / ((math.hypot(*d1) * math.hypot(*d2)) or 1e-12)
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
+
+APPARATUS_BODY_TYPES = {'beaker', 'alcohol_lamp', 'asbestos_net', 'test_tube', 'flask'}
+STAND_STRUCTURE_PARTS = ('rod', 'ring_arm', 'shelf_arm', 'hanger_arm')
+
+
+def validate_apparatus_interference(elements, component_types):
+    """Thermal apparatus must not interpenetrate (requirements 4.2 #5, R03.1).
+
+    - iron_stand rod / ring arm / shelf arm / hanger arm must not pass through a beaker, lamp, net or tube body;
+    - an alcohol-lamp flame must stay below the asbestos net (or the ring) it heats;
+    - a lamp standing over the stand base must not sink into it, and a beaker must not sink into its net.
+    """
+    if not any(t == 'iron_stand' for t in component_types.values()):
+        return
+    from figure_drawing import samples
+
+    def parts_of(cid):
+        return [e for e in elements if isinstance(e, dict) and str(e.get('id', '')).startswith(cid + '/')]
+
+    def box(els):
+        pts = [q for e in els for q in samples(e)]
+        if not pts:
+            return None
+        return [min(q[0] for q in pts), min(q[1] for q in pts), max(q[0] for q in pts), max(q[1] for q in pts)]
+
+    bodies = {}
+    for cid, ctype in component_types.items():
+        if ctype not in APPARATUS_BODY_TYPES:
+            continue
+        els = [e for e in parts_of(cid) if e.get('kind') != 'label'
+               and not any(k in e['id'] for k in ('/flame', '/inner_flame', '/steam', '/lid'))]
+        b = box(els)
+        if b:
+            bodies[cid] = (ctype, b)
+    for sid, stype in component_types.items():
+        if stype != 'iron_stand':
+            continue
+        stand = {e['id'].split('/', 1)[1]: e for e in parts_of(sid)}
+        for part in STAND_STRUCTURE_PARTS:
+            el = stand.get(part)
+            if el is None:
+                continue
+            pts = samples(el)
+            for cid, (ctype, b) in bodies.items():
+                inner = [b[0] + 1.5, b[1] + 1.5, b[2] - 1.5, b[3] - 1.5]
+                if inner[0] >= inner[2] or inner[1] >= inner[3]:
+                    continue
+                if any(_segment_intersects_box(a, c, inner) for a, c in zip(pts, pts[1:])):
+                    raise ValueError(f'铁架台 {sid} 的 {part} 穿入 {cid}（{ctype}）主体，请改用同轴装配或移开立杆')
+        base = stand.get('base')
+        if base is None:
+            continue
+        base_top = min(q[1] for q in samples(base))
+        base_x0, base_x1 = min(q[0] for q in samples(base)), max(q[0] for q in samples(base))
+        for cid, (ctype, b) in bodies.items():
+            if ctype == 'alcohol_lamp' and b[0] < base_x1 and b[2] > base_x0 and b[3] > base_top + 0.75:
+                raise ValueError(f'酒精灯 {cid} 底部（y={b[3]:.1f}）穿入铁架台 {sid} 底座（上沿 y={base_top:.1f}）')
+    nets = [(cid, b) for cid, (t, b) in bodies.items() if t == 'asbestos_net']
+    rings = [e for sid, t in component_types.items() if t == 'iron_stand'
+             for e in parts_of(sid) if e['id'].endswith('/ring')]
+    for cid, ctype in component_types.items():
+        if ctype == 'alcohol_lamp':
+            flames = [e for e in parts_of(cid) if '/flame' in e['id']]
+            fb = box(flames)
+            if not fb:
+                continue
+            supports = [b for _, b in nets] + [box([r]) for r in rings]
+            for sb in supports:
+                if sb and fb[0] < sb[2] and fb[2] > sb[0] and fb[1] < sb[3] - 0.75 and fb[3] > sb[1]:
+                    raise ValueError(f'酒精灯 {cid} 火焰穿入上方石棉网/铁圈，请调整高度使外焰顶端贴近其底面')
+        if ctype == 'beaker':
+            b = bodies.get(cid, (None, None))[1]
+            for _, nb in nets:
+                if b and b[0] < nb[2] and b[2] > nb[0] and nb[1] < b[3] - 0.75 < nb[3]:
+                    raise ValueError(f'烧杯 {cid} 底部穿入石棉网，请使杯底贴合网面')
 
 
 def validate_data_space(elements, data_spaces, readings, understanding):
@@ -1419,7 +1615,14 @@ def validate_data_space(elements, data_spaces, readings, understanding):
             if abs(actual_val - expected_val) > tol_val:
                 raise ValueError(f'组件 {cid} 实际渲染液柱读数 {actual_val:.3f} 与期望 {expected_val:g} 偏差超过 {tol_val:g}')
         elif rd['kind'] in {'phys_meter', 'meter_dial'}:
-            wired_terms = rd.get('wired_terminals') or []
+            wired_terms = list(rd.get('wired_terminals') or [])
+            for pair in understanding.get('terminal_connections') or []:
+                ends = [pair.get('from'), pair.get('to')] if isinstance(pair, dict) else list(pair)
+                for end_name in ends:
+                    if isinstance(end_name, str) and end_name.startswith(cid + '.'):
+                        term = end_name[len(cid) + 1:]
+                        if term not in wired_terms:
+                            wired_terms.append(term)
             ranges = rd.get('ranges') or []
             if len(ranges) == 2 and wired_terms:
                 pos_terms = [t for t in wired_terms if t not in {'-', 'neg'}]
@@ -1495,6 +1698,22 @@ def validate_state_checks(elements, understanding, font_path=None):
                 if not el or el.get('kind') != 'circle':
                     raise ValueError(f'monotonic_radius 元素 {eid} 必须是 circle')
                 circles.append((el['center'][1], el['radius'], eid))
+            liquid = by_id.get(chk['liquid']) if chk.get('liquid') else None
+            if chk.get('liquid') and liquid is None:
+                raise ValueError(f'monotonic_radius 引用的液面元素 {chk["liquid"]} 不存在')
+            if liquid is None:
+                surfaces = [e for e in elements if isinstance(e, dict) and str(e.get('id', '')).endswith('/liquid')
+                            and e.get('kind') in {'line', 'polyline'}]
+                xs = [by_id[eid]['center'][0] for eid in eids]
+                surfaces = [e for e in surfaces if min(q[0] for q in e['points']) <= min(xs)
+                            and max(q[0] for q in e['points']) >= max(xs)]
+                liquid = surfaces[0] if len(surfaces) == 1 else None
+            if liquid is not None:
+                surface_y = min(q[1] for q in liquid['points'])
+                for cy_, r_, eid_ in circles:
+                    if cy_ - r_ < surface_y + 0.5:
+                        raise ValueError(f'气泡 {eid_} 越出液面（顶端 y={cy_ - r_:.1f}，液面 y={surface_y:.1f}），'
+                                         '应完整画在液体内部')
             # Sort from bottom (largest y) to top (smallest y) when direction=='up'
             direction = chk.get('direction', 'up')
             circles.sort(key=lambda c: -c[0] if direction == 'up' else c[0])
@@ -1543,43 +1762,103 @@ def _point_to_box_dist(p, box):
     return math.hypot(dx, dy)
 
 
-def check_label_element_collisions(elements, font_path=None):
-    """Return list of (label_id, element_id) pairs where a non-symbol label visibly collides with lines/shapes."""
+INTERNAL_CLEARANCE_RATIO = 0.03
+
+
+def label_ink_box(element, font_path=None, scale=4):
+    """Tight glyph-ink bounding box of a label in scene units (measured at a fine raster scale)."""
+    from figure_drawing import layout_label
+    from PIL import Image, ImageDraw
+    draw = ImageDraw.Draw(Image.new('L', (1, 1)))
+    laid = layout_label(element, font_path, scale)
+    boxes = [draw.textbbox((run['dx'], laid['y'] * scale + run['dy']), run['text'], font=run['font'], anchor='ls')
+             for run in laid['runs'] if run['text'].strip()]
+    if not boxes:
+        x, y = point_of(element['at'])
+        return [x, y, x, y]
+    return [min(b[0] for b in boxes) / scale, min(b[1] for b in boxes) / scale,
+            max(b[2] for b in boxes) / scale, max(b[3] for b in boxes) / scale]
+
+
+def point_of(value):
+    return float(value[0]), float(value[1])
+
+
+def _segment_box_distance(a, b, box):
+    """Exact Euclidean distance between segment ab and an axis-aligned box (0 when they touch)."""
+    x0, y0, x1, y1 = box
+    if _segment_intersects_box(a, b, box) or (x0 <= a[0] <= x1 and y0 <= a[1] <= y1):
+        return 0.0
+    best = min(_point_to_box_dist(a, box), _point_to_box_dist(b, box))
+    for corner in ((x0, y0), (x1, y0), (x0, y1), (x1, y1)):
+        best = min(best, _point_to_segment_dist(corner, a, b))
+    return best
+
+
+def check_label_element_collisions(elements, font_path=None, *, clearance_ratio=0.25, details=False):
+    """Labels must keep >= clearance_ratio × font size of clear space from every drawn stroke.
+
+    Measured from the label's glyph ink to the outer edge of each stroke (half stroke width).
+    A component's own fixed text (``symbol`` labels) only has to stay clear of that component's fixed
+    outline by INTERNAL_CLEARANCE_RATIO × size; against the moving needle, wires and every other part
+    the full clearance applies. Leader lines ending beside their label are exempt. Returns (label_id, element_id) pairs, or dicts with
+    the measured gap when ``details``.
+    """
     from figure_drawing import samples
     labels = []
     for e in elements:
-        if isinstance(e, dict) and e.get('kind') == 'label' and not e.get('symbol'):
-            bx = label_box(e, font_path)
-            ix = min(2.0, (bx[2] - bx[0]) * 0.22)
-            iy = min(2.0, (bx[3] - bx[1]) * 0.22)
-            shrunk = [bx[0] + ix, bx[1] + iy, bx[2] - ix, bx[3] - iy]
-            if shrunk[0] < shrunk[2] and shrunk[1] < shrunk[3]:
-                labels.append((e['id'], bx, shrunk))
+        if isinstance(e, dict) and e.get('kind') == 'label':
+            size = float(e.get('size', 18))
+            owner = e['id'].split('/', 1)[0] + '/' if e.get('symbol') and '/' in e['id'] else None
+            labels.append((e['id'], label_ink_box(e, font_path), size * clearance_ratio, owner,
+                           size * INTERNAL_CLEARANCE_RATIO))
     if not labels:
         return []
+    avoid_needle = {e['id']: bool(e.get('avoid_needle')) for e in elements
+                    if isinstance(e, dict) and e.get('kind') == 'label'}
     collisions = []
     for el in elements:
         if not isinstance(el, dict) or el.get('kind') == 'label':
             continue
+        if '_grid' in str(el.get('id', '')):
+            continue  # background grid of a coordinate system is not a wire, curve, outline or terminal
         pts = samples(el)
         if not pts:
             continue
+        half = float(el.get('stroke_width', 1.5)) / 2
         is_open_line = el.get('kind') in {'line', 'polyline'} and not el.get('connection')
-        for lid, full_box, shrunk in labels:
-            # Allow deliberate leader lines whose endpoint terminates right beside the label box
-            if is_open_line and (_point_to_box_dist(pts[0], full_box) <= 6.0 or _point_to_box_dist(pts[-1], full_box) <= 6.0):
+        filled = el.get('fill') == 'black'
+        for lid, box, outer_clearance, owner, inner_clearance in labels:
+            if el.get('leader_for') == lid:
                 continue
-            hit = False
+            clearance = outer_clearance
+            if owner and el['id'].startswith(owner):
+                # A component's fixed text was laid out with its own outline: it only must not touch it.
+                # Reading-driven parts (the needle) move, so they keep the full clearance.
+                if not (el['id'].endswith('/needle') and avoid_needle.get(lid)):
+                    clearance = inner_clearance
+            if is_open_line and (_point_to_box_dist(pts[0], box) <= clearance + 6.0
+                                 or _point_to_box_dist(pts[-1], box) <= clearance + 6.0):
+                continue
             if len(pts) == 1:
-                hit = shrunk[0] <= pts[0][0] <= shrunk[2] and shrunk[1] <= pts[0][1] <= shrunk[3]
+                gap = _point_to_box_dist(pts[0], box) - half
             else:
-                for p0, p1 in zip(pts, pts[1:]):
-                    if _segment_intersects_box(p0, p1, shrunk):
-                        hit = True
-                        break
-            if hit:
-                collisions.append((lid, el['id']))
+                gap = min(_segment_box_distance(p0, p1, box) for p0, p1 in zip(pts, pts[1:])) - half
+            if filled and len(pts) >= 3 and _point_in_polygon(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), pts):
+                gap = 0.0
+            if gap < clearance - 1e-6:
+                collisions.append({'label': lid, 'element': el['id'], 'gap': round(gap, 2),
+                                   'required': round(clearance, 2)} if details else (lid, el['id']))
     return collisions
+
+
+def _point_in_polygon(p, poly):
+    x, y = p
+    inside = False
+    for (x1, y1), (x2, y2) in zip(poly, poly[1:] + poly[:1]):
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / ((y2 - y1) or 1e-12) + x1:
+            inside = not inside
+    return inside
 
 
 def _expand_template_instances(scene):
@@ -1647,8 +1926,9 @@ def expand_scene(scene, *, understanding=None, font_path=None):
         if isinstance(eid, str) and '/' in eid:
             raise ValueError(f'元素 id 不能包含 "/"（保留给组件展开）：{eid}')
     terminals, owners, junctions, circuit_ids, physical_ids = {}, {}, {}, set(), set()
+    component_types = {}
     data_spaces, readings = {}, {}
-    gap_boxes, keepout_circles = [], []
+    gap_boxes, keepout_circles, keepout_polygons = [], [], []
     elements = []
     for element in scene['elements']:
         if not isinstance(element, dict):
@@ -1656,6 +1936,7 @@ def expand_scene(scene, *, understanding=None, font_path=None):
             continue
         if element.get('kind') == 'component':
             parts, points, meta = _expand_component_with_meta(element, kinds, params)
+            component_types[element['id']] = element.get('type')
             elements.extend(parts)
             terminals[element['id']] = points
             owners[element['id']] = element['object_id']
@@ -1667,6 +1948,8 @@ def expand_scene(scene, *, understanding=None, font_path=None):
                 gap_boxes.append(meta['gap_box'])
             if 'keepout_circles' in meta:
                 keepout_circles.extend(meta['keepout_circles'])
+            if 'keepout_polygons' in meta:
+                keepout_polygons.extend(meta['keepout_polygons'])
             if element.get('type') in CIRCUIT_TYPES:
                 circuit_ids.add(element['id'])
             if element.get('type') in PHYSICAL_ELECTRICAL_TYPES:
@@ -1772,6 +2055,7 @@ def expand_scene(scene, *, understanding=None, font_path=None):
     dx, dy = 0.0, 0.0
     if 'fit' in scene:
         _, dx, dy = _fit_canvas_with_shift(scene, font_path)
+    validate_apparatus_interference(scene['elements'], component_types)
     # Build shifted anchor/data-space/reading tables for geometric validation
     if isinstance(understanding, dict):
         if 'terminal_connections' in understanding:
@@ -1786,6 +2070,9 @@ def expand_scene(scene, *, understanding=None, font_path=None):
                                round(b[2] + dx, 4), round(b[3] + dy, 4)] for b in gap_boxes],
                 'circles': [[round(c[0] + dx, 4), round(c[1] + dy, 4), c[2]] for c in keepout_circles],
                 'junctions': [[round(pos[0] + dx, 4), round(pos[1] + dy, 4)] for pos, _ in junctions.values()],
+                'polygons': [{'component': kp['component'],
+                              'points': [[round(x + dx, 4), round(y + dy, 4)] for x, y in kp['points']]}
+                             for kp in keepout_polygons],
             }
             validate_terminal_connections(scene['elements'], anchors, understanding, keepouts=shifted_keepouts)
         if 'data_space' in understanding:

@@ -37,6 +37,31 @@ from test_figures import document, reviews, scene as base_scene  # noqa: E402
 from test_redraw_v1_1 import _fill_reviews, _simple_scene  # noqa: E402
 
 
+SVG_BLIP_URI = '{96DAC541-7B7A-43D3-8B79-37D633B846F1}'
+
+
+def assert_svgblip_structure(test, zf):
+    """Every SVG picture: main a:blip -> in-package PNG fallback, extLst/ext[uri]/asvg:svgBlip -> SVG."""
+    ns = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
+          'asvg': 'http://schemas.microsoft.com/office/drawing/2016/SVG/main',
+          'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'}
+    root = etree.fromstring(zf.read('word/document.xml'))
+    rels = {r.get('Id'): r.get('Target') for r in etree.fromstring(zf.read('word/_rels/document.xml.rels'))}
+    blips = root.findall('.//a:blip', ns)
+    test.assertTrue(blips)
+    svg_targets = []
+    for blip in blips:
+        main = rels[blip.get('{%s}embed' % ns['r'])]
+        test.assertTrue(main.endswith('.png'), main)
+        ext = blip.find('a:extLst/a:ext', ns)
+        test.assertEqual(ext.get('uri'), SVG_BLIP_URI)
+        svg_rid = ext.find('asvg:svgBlip', ns).get('{%s}embed' % ns['r'])
+        test.assertTrue(rels[svg_rid].endswith('.svg'))
+        svg_targets.append(rels[svg_rid])
+    test.assertIn('image/svg+xml', zf.read('[Content_Types].xml').decode('utf-8'))
+    return svg_targets
+
+
 def _has_cjk_font():
     try:
         pick_font(16, '液体')
@@ -295,13 +320,13 @@ class RedrawV14Tests(unittest.TestCase):
         doc = document(self.root, count=1)
         ledger = generate(doc, self.root, self.root / 'imgs', mode='redraw')
         reviewed, _ = complete(ledger, reviews(ledger), self.root)
-        # Normal original DOCX embeds ONLY word/media/*.svg (zero PNG!)
+        # SVG via asvg:svgBlip; the main a:blip carries an in-package PNG fallback (no PNG on disk)
         rev_json = _write_json(self.root / 'rev.json', reviewed)
         docx_p = export_docx(rev_json, self.root / 'vec.docx', word_confirmed=True)
         with ZipFile(docx_p) as zf:
-            media = [n for n in zf.namelist() if n.startswith('word/media/')]
-            self.assertEqual(media, ['word/media/image1.svg'])
-            self.assertIn('image/svg+xml', zf.read('[Content_Types].xml').decode('utf-8'))
+            self.assertEqual(assert_svgblip_structure(self, zf), ['media/image2.svg'])
+        self.assertEqual(sorted(p.name for p in self.root.rglob('*.png') if p.name != 'scan.png'
+                                and 'source' not in p.name and 'preview' not in p.name), [])
         self.assertTrue(audit(docx_p, student=False)['ok'])
         cons = consistency(docx_p, reviewed, source=rev_json)
         self.assertTrue(cons['ok'], cons)
@@ -311,7 +336,7 @@ class RedrawV14Tests(unittest.TestCase):
         with ZipFile(docx_p) as zin, ZipFile(buf, 'w') as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
-                if item.filename == 'word/media/image1.svg':
+                if item.filename == 'word/media/image2.svg':
                     data = data.replace(b'viewBox="0 0 400 300"', b'viewBox="0 0 400 150"')
                 zout.writestr(item, data)
         bad_aspect = self.root / 'bad_aspect.docx'
@@ -441,8 +466,7 @@ class RedrawV14Tests(unittest.TestCase):
         del_out = self.root / 'variant_pkg'
         deliv = variants.deliver(led_file, 'docx', del_out, word_confirmed=True)
         with ZipFile(deliv['files']['docx']) as zf:
-            media = [n for n in zf.namelist() if n.startswith('word/media/')]
-            self.assertEqual(media, ['word/media/image1.svg'])
+            self.assertEqual(len(assert_svgblip_structure(self, zf)), 1)
 
     def test_a07_s01_s05_end_to_end_sample_bundle_builds_cleanly(self):
         if not _has_cjk_font() and os.environ.get('GITHUB_ACTIONS') != 'true':
@@ -458,9 +482,7 @@ class RedrawV14Tests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in out.glob('*.svg')),
                          ['s01_f20.svg', 's02_f21b.svg', 's03_f24a.svg', 's04_f26.svg', 's05_f27.svg'])
         with ZipFile(out / 's01_s05_vector.docx') as zf:
-            media = sorted(n for n in zf.namelist() if n.startswith('word/media/'))
-            self.assertEqual(len(media), 5)
-            self.assertTrue(all(m.endswith('.svg') for m in media))
+            self.assertEqual(len(assert_svgblip_structure(self, zf)), 5)
 
 
 if __name__ == '__main__':

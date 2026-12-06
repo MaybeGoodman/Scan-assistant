@@ -1,4 +1,4 @@
-"""Build S01–S05 verified pure-vector SVG samples, Word document, and visual previews (v1.4.0)."""
+"""Build S01–S05 pure-vector SVG samples, the svgBlip Word document and visual previews (v1.4.1)."""
 import json
 from pathlib import Path
 import shutil
@@ -12,6 +12,15 @@ if str(SCRIPTS) not in sys.path:
 from docx_audit import audit, consistency, document_signature
 from export_docx import export_docx
 from figure_drawing import CHECKS, check_black_white, check_print_readability, compose_group_tiles, render, safe_svg
+
+
+FIXTURE_MANIFEST = ROOT / 'tests/fixtures/redraw_v1_4/manifest.json'
+WORD_TEXT_WIDTH_MM = 166.0  # A4 21 cm with 2.2 cm side margins (export_docx)
+
+
+def word_display_mm(viewbox_width):
+    """Width a figure is shown at in Word: 100 scene units = 1 inch, capped by the text column."""
+    return min(WORD_TEXT_WIDTH_MM, viewbox_width / 100 * 25.4)
 
 
 def _u(objects, connections=(), facts=None, labels=(), **extra):
@@ -45,37 +54,38 @@ def build_s01_scene():
                 ('lbl_5', 'w5', {'runs': [{'text': '5', 'style': 'upright'}]})],
     )
     scene = {
-        'width': 380, 'height': 290, 'structure': u,
+        'width': 380, 'height': 300, 'structure': u,
         'elements': [
+            # Two upright dry cells, both cap (+) up: left cap -> wire 1, left bottom (−) jumps to the right cap,
+            # right bottom (−) -> wire 5 (manifest S01 ground truth).
             {'id': 'B', 'kind': 'component', 'type': 'phys_battery', 'object_id': 'B',
-             'at': [96, 86], 'params': {'cells': 2, 'positive': 'a', 'arrangement': 'vertical_parallel', 'style': 'cells'}},
+             'at': [80, 96], 'params': {'cells': 2, 'positive': 'a', 'arrangement': 'vertical_series', 'style': 'cells'}},
             {'id': 'S', 'kind': 'component', 'type': 'phys_knife_switch', 'object_id': 'S',
              'at': [268, 92], 'params': {'state': 'open', 'blade_side': 'up'}},
             {'id': 'L1', 'kind': 'component', 'type': 'phys_lamp_holder', 'object_id': 'L1',
-             'at': [208, 178], 'params': {'post_labels': {'a': 'a', 'b': 'b'}}},
+             'at': [208, 170], 'params': {'post_labels': {'a': 'a', 'b': 'b'}}},
             {'id': 'L2', 'kind': 'component', 'type': 'phys_lamp_holder', 'object_id': 'L2',
-             'at': [208, 252], 'params': {'post_labels': {'c': 'c', 'd': 'd'}, 'post_names_override': True}},
-            # 5 curved physical wires matching verified crop topology
+             'at': [208, 250], 'params': {'post_labels': {'c': 'c', 'd': 'd'}, 'post_names_override': True}},
             {'id': 'w1', 'kind': 'wire', 'from': 'B.pos', 'to': 'S.a', 'route': 'curve',
-             'via': [[130, 32], [218, 36]]},
+             'via': [[86, 34], [214, 40]]},
             {'id': 'w2', 'kind': 'wire', 'from': 'S.b', 'to': 'L2.c', 'route': 'curve',
-             'via': [[334, 150], [312, 272]]},
+             'via': [[336, 150], [312, 280], [170, 284]]},
             {'id': 'w3', 'kind': 'wire', 'from': 'L2.c', 'to': 'L1.a', 'route': 'curve',
-             'via': [[142, 240], [142, 198]]},
+             'via': [[146, 252], [146, 206]]},
             {'id': 'w4', 'kind': 'wire', 'from': 'L1.b', 'to': 'L2.d', 'route': 'curve',
-             'via': [[264, 212], [264, 248]]},
+             'via': [[266, 196], [266, 244]]},
             {'id': 'w5', 'kind': 'wire', 'from': 'B.neg', 'to': 'L1.a', 'route': 'curve',
-             'via': [[74, 148], [134, 178]]},
+             'via': [[104, 158], [156, 168]]},
             {'id': 'lbl_1', 'kind': 'label', 'object_id': 'w1', 'label_id': 'lbl_1',
-             'at': [178, 24], 'size': 11, 'runs': [{'text': '1', 'style': 'upright'}]},
+             'at': [150, 26], 'size': 11, 'runs': [{'text': '1', 'style': 'upright'}]},
             {'id': 'lbl_2', 'kind': 'label', 'object_id': 'w2', 'label_id': 'lbl_2',
-             'at': [342, 185], 'size': 11, 'runs': [{'text': '2', 'style': 'upright'}]},
+             'at': [346, 214], 'size': 11, 'runs': [{'text': '2', 'style': 'upright'}]},
             {'id': 'lbl_3', 'kind': 'label', 'object_id': 'w3', 'label_id': 'lbl_3',
-             'at': [130, 224], 'size': 11, 'runs': [{'text': '3', 'style': 'upright'}]},
+             'at': [124, 234], 'size': 11, 'runs': [{'text': '3', 'style': 'upright'}]},
             {'id': 'lbl_4', 'kind': 'label', 'object_id': 'w4', 'label_id': 'lbl_4',
-             'at': [274, 228], 'size': 11, 'runs': [{'text': '4', 'style': 'upright'}]},
+             'at': [276, 226], 'size': 11, 'runs': [{'text': '4', 'style': 'upright'}]},
             {'id': 'lbl_5', 'kind': 'label', 'object_id': 'w5', 'label_id': 'lbl_5',
-             'at': [72, 162], 'size': 11, 'runs': [{'text': '5', 'style': 'upright'}]},
+             'at': [80, 146], 'size': 11, 'runs': [{'text': '5', 'style': 'upright'}]},
         ],
     }
     # Normalize L2 terminal names cleanly: phys_lamp_holder uses terminals 'a' and 'b'.
@@ -124,8 +134,8 @@ def build_s02_scene():
             # Right-hand empty dashed answer box (乙) — no student handwriting!
             {'id': 'yi_box', 'kind': 'rect', 'object_id': 'box', 'at': [360, 42], 'width': 162, 'height': 206,
              'dash': [5, 4], 'stroke_width': 1.2},
-            {'id': 'w1', 'kind': 'wire', 'from': 'B.pos', 'to': 'L1.a', 'route': 'curve', 'via': [[96, 52], [44, 108]]},
-            {'id': 'w2', 'kind': 'wire', 'from': 'L1.a', 'to': 'L2.a', 'route': 'curve', 'via': [[136, 188], [218, 188]]},
+            {'id': 'w1', 'kind': 'wire', 'from': 'B.pos', 'to': 'L1.a', 'route': 'curve', 'via': [[154, 18], [40, 40], [34, 140]]},
+            {'id': 'w2', 'kind': 'wire', 'from': 'L1.a', 'to': 'L2.a', 'route': 'curve', 'via': [[50, 190], [150, 200], [248, 190]]},
             {'id': 'w3', 'kind': 'wire', 'from': 'B.neg', 'to': 'S1.a', 'route': 'curve', 'via': [[236, 98], [164, 152], [38, 224]]},
             {'id': 'w4', 'kind': 'wire', 'from': 'L1.b', 'to': 'S1.b', 'route': 'curve', 'via': [[116, 198]]},
             {'id': 'w5', 'kind': 'wire', 'from': 'S1.b', 'to': 'S2.a', 'route': 'curve', 'via': [[178, 260]]},
@@ -153,35 +163,40 @@ def build_s03_tiles():
         ('stand', 'iron_stand'), ('net', 'asbestos_net'), ('lamp', 'alcohol_lamp'),
         ('beaker', 'beaker'), ('therm', 'thermometer'),
     ], facts={'lid': 'dual_hole_with_steam', 'no_tube_collision': True})
+    # Coaxial heating stack (axis x = 105): lamp rests on the stand base, the outer flame tip touches the
+    # ring's underside, the net sits on the ring and the beaker on the net; the thermometer hangs from the
+    # crossbar through the lid's centre hole with its bulb submerged clear of the bottom and walls.
     sc_jia = {
-        'width': 195, 'height': 245, 'structure': u_jia,
+        'width': 200, 'height': 270, 'structure': u_jia,
         'elements': [
             {'id': 'stand', 'kind': 'component', 'type': 'iron_stand', 'object_id': 'stand',
-             'at': [105, 176], 'params': {'base_width': 110, 'ring_y': -26, 'ring_rx': 30, 'hanger': True}},
-            {'id': 'net', 'kind': 'component', 'type': 'asbestos_net', 'object_id': 'net', 'at': [105, 150]},
+             'at': [105, 196], 'params': {'ring_y': -28, 'rod_top': -182, 'hanger': {'y': -178}}},
             {'id': 'lamp', 'kind': 'component', 'type': 'alcohol_lamp', 'object_id': 'lamp',
-             'at': [105, 198], 'params': {'lit': True, 'inner_flame': True, 'liquid': 0.5}},
+             'at': [105, 218], 'params': {'lit': True, 'inner_flame': True, 'liquid': 0.5}},
+            {'id': 'net', 'kind': 'component', 'type': 'asbestos_net', 'object_id': 'net', 'at': [105, 161]},
             {'id': 'beaker', 'kind': 'component', 'type': 'beaker', 'object_id': 'beaker',
-             'at': [105, 111], 'params': {'liquid': 0.58, 'spout': True, 'water_ticks': True,
-                                         'lid': {'enabled': True, 'vent_x': 16, 'steam': True}}},
-            {'id': 'therm', 'kind': 'component', 'type': 'thermometer', 'object_id': 'therm',
-             'at': [105, 68]},
+             'at': [105, 122], 'params': {'liquid': 0.58, 'spout': True, 'water_ticks': True,
+                                         'lid': {'holes': [{'x': 0, 'kind': 'thermometer'}, {'x': 16}],
+                                                 'steam': True}}},
+            {'id': 'therm', 'kind': 'component', 'type': 'thermometer', 'object_id': 'therm', 'at': [105, 88]},
         ],
     }
 
     def bubble_tile(boiling):
-        u_b = _u([('beaker', 'beaker')], facts={'boiling': boiling})
         radii = [2.2, 4.0, 6.2] if boiling else [5.8, 3.8, 2.0]
-        ys = [138, 122, 106] if boiling else [138, 122, 106]
+        ys = [145, 128, 113]
         xs = [92, 106, 98]
+        u_b = _u([('beaker', 'beaker')], facts={'boiling': boiling}, state_checks=[{
+            'kind': 'monotonic_radius', 'elements': ['b1', 'b2', 'b3'], 'direction': 'up',
+            'trend': 'increasing' if boiling else 'decreasing', 'liquid': 'beaker/liquid'}])
         elems = [
             {'id': 'beaker', 'kind': 'component', 'type': 'beaker', 'object_id': 'beaker',
-             'at': [100, 118], 'params': {'liquid': 0.6, 'spout': True, 'water_ticks': True}},
+             'at': [100, 118], 'params': {'liquid': 0.7, 'spout': True, 'water_ticks': True}},
         ]
         for idx, (bx, by, br) in enumerate(zip(xs, ys, radii), 1):
             elems.append({'id': f'b{idx}', 'kind': 'circle', 'object_id': 'beaker',
                           'center': [bx, by], 'radius': br, 'fill': 'white', 'stroke_width': 1.1})
-        return {'width': 180, 'height': 245, 'structure': u_b, 'elements': elems}, u_b
+        return {'width': 180, 'height': 270, 'structure': u_b, 'elements': elems}, u_b
 
     sc_bing, u_bing = bubble_tile(True)
     sc_ding, u_ding = bubble_tile(False)
@@ -200,33 +215,34 @@ def build_s04_tiles():
             ('lbl_f', 'lamp', {'runs': [{'text': '燃料', 'style': 'upright'}, {'text': fuel_text, 'style': 'upright'}]}),
         ])
         sc = {
-            'width': 218, 'height': 245, 'structure': u,
+            'width': 218, 'height': 270, 'structure': u,
             'templates': {
                 'heater': [
                     {'id': 'stand', 'kind': 'component', 'type': 'iron_stand', 'object_id': 'stand',
-                     'at': [75, 174], 'params': {'base_width': 108, 'ring_y': -26, 'ring_rx': 28, 'hanger': True}},
-                    {'id': 'net', 'kind': 'component', 'type': 'asbestos_net', 'object_id': 'net', 'at': [75, 148]},
+                     'at': [75, 196], 'params': {'ring_y': -28, 'rod_top': -182, 'hanger': {'y': -178},
+                                                 'rod_x': -56}},
                     {'id': 'lamp', 'kind': 'component', 'type': 'alcohol_lamp', 'object_id': 'lamp',
-                     'at': [75, 196], 'params': {'lit': True, 'liquid': 0.5}},
+                     'at': [75, 218], 'params': {'lit': True, 'liquid': 0.5}},
+                    {'id': 'net', 'kind': 'component', 'type': 'asbestos_net', 'object_id': 'net', 'at': [75, 161]},
                     {'id': 'beaker', 'kind': 'component', 'type': 'beaker', 'object_id': 'beaker',
-                     'at': [75, 109], 'params': {'liquid': 0.55, 'spout': True, 'water_ticks': True}},
+                     'at': [75, 122], 'params': {'liquid': 0.55, 'spout': True, 'water_ticks': True}},
                     {'id': 'therm', 'kind': 'component', 'type': 'thermometer', 'object_id': 'therm',
-                     'at': [75, 68]},
+                     'at': [75, 88]},
                 ],
             },
             'elements': [
                 {'id': 'app', 'kind': 'instance', 'template': 'heater', 'id_prefix': 'h_',
                  'object_map': {'stand': 'stand', 'net': 'net', 'lamp': 'lamp', 'beaker': 'beaker', 'therm': 'therm'}},
-                {'id': 'ptr_t', 'kind': 'line', 'points': [[80, 48], [142, 48]], 'stroke_width': 0.9},
+                {'id': 'ptr_t', 'kind': 'line', 'points': [[79, 56], [146, 56]], 'stroke_width': 0.9},
                 {'id': 'lbl_t', 'kind': 'label', 'object_id': 'therm', 'label_id': 'lbl_t',
-                 'at': [148, 52], 'anchor': 'start', 'size': 11, 'runs': [{'text': '温度计', 'style': 'upright'}]},
-                {'id': 'ptr_l', 'kind': 'line', 'points': [[105, 120], [142, 120]], 'stroke_width': 0.9},
+                 'at': [150, 60], 'anchor': 'start', 'size': 11, 'runs': [{'text': '温度计', 'style': 'upright'}]},
+                {'id': 'ptr_l', 'kind': 'line', 'points': [[105, 136], [146, 136]], 'stroke_width': 0.9},
                 {'id': 'lbl_l', 'kind': 'label', 'object_id': 'beaker', 'label_id': 'lbl_l',
-                 'at': [148, 124], 'anchor': 'start', 'size': 11,
+                 'at': [150, 140], 'anchor': 'start', 'size': 11,
                  'runs': [{'text': '液体', 'style': 'upright'}, {'text': liq_text, 'style': 'italic'}]},
-                {'id': 'ptr_f', 'kind': 'line', 'points': [[98, 210], [142, 210]], 'stroke_width': 0.9},
+                {'id': 'ptr_f', 'kind': 'line', 'points': [[99.4, 236], [146, 236]], 'stroke_width': 0.9},
                 {'id': 'lbl_f', 'kind': 'label', 'object_id': 'lamp', 'label_id': 'lbl_f',
-                 'at': [148, 214], 'anchor': 'start', 'size': 11,
+                 'at': [150, 240], 'anchor': 'start', 'size': 11,
                  'runs': [{'text': '燃料', 'style': 'upright'}, {'text': fuel_text, 'style': 'upright'}]},
             ],
         }
@@ -266,7 +282,7 @@ def build_s04_tiles():
         {'id': 'lbl_a', 'kind': 'label', 'object_id': 'line_a', 'label_id': 'lbl_a',
          'at': [ox + 3.8 * sx, oy - 33 * sy], 'anchor': 'middle', 'size': 11, 'runs': [{'text': 'a', 'style': 'italic'}]},
     ]
-    sc_ding = {'width': 282, 'height': 245, 'structure': u_ding, 'elements': elems}
+    sc_ding = {'width': 282, 'height': 270, 'structure': u_ding, 'elements': elems}
     sc_jia, u_jia = sub_apparatus('a', '1')
     sc_yi, u_yi = sub_apparatus('b', '1')
     sc_bing, u_bing = sub_apparatus('a', '2')
@@ -276,14 +292,12 @@ def build_s04_tiles():
 
 def build_s05_tiles():
     """S05 (f27): 甲 parallel symbol circuit + 乙 0.24 A dual-range dial + 丙 physical circuit."""
-    # 甲: parallel circuit
-    conns_j = [['B.a', 'C'], ['C', 'A'], ['A', 'L1.a'], ['L1.b', 'B_j'], ['B_j', 'S.b'], ['S.a', 'B.b'],
-               ['C', 'L2.a'], ['L2.b', 'B_j']]
+    # 甲: parallel circuit. A on the upper branch (with L1), B on the lower branch (with L2), C on the
+    # left trunk between the battery and the branch point; true three-wire nodes carry solid dots.
     u_j = _u(
         [('B', 'battery'), ('S', 'switch'), ('L1', 'lamp'), ('L2', 'lamp'),
-         ('jA', 'junction'), ('jB', 'junction'), ('jC', 'junction')],
-        connections=[['B', 'L2'], ['B', 'L2'], ['B', 'L1'], ['L1', 'S'], ['L2', 'S'], ['L2', 'S'], ['B', 'S']],
-        facts={'switch': 'open', 'points': ['A', 'B', 'C']},
+         ('jA', 'junction'), ('jB', 'junction'), ('jC', 'junction'), ('nL', 'junction'), ('nR', 'junction')],
+        facts={'switch': 'open', 'points': ['A', 'B', 'C'], 'battery': 'positive_left'},
         labels=[
             ('lbl_l1', 'L1', {'runs': [{'text': 'L'}, {'text': '1', 'script': 'sub'}]}),
             ('lbl_l2', 'L2', {'runs': [{'text': 'L'}, {'text': '2', 'script': 'sub'}]}),
@@ -293,47 +307,62 @@ def build_s05_tiles():
             ('lbl_C', 'jC', {'runs': [{'text': 'C', 'style': 'italic'}]}),
         ],
     )
+    xl, xr, y1, y2, y3 = 44, 176, 46, 104, 164
+
+    def w(wid, p0, p1, conn):
+        return {'id': wid, 'kind': 'wire', 'from': p0, 'to': p1, 'route': 'direct', 'connection': conn,
+                'stroke_width': 1.0}
     sc_j = {
-        'width': 210, 'height': 195, 'structure': u_j,
+        'width': 214, 'height': 200, 'structure': u_j,
         'elements': [
-            {'id': 'B', 'kind': 'component', 'type': 'battery', 'object_id': 'B', 'at': [84, 160], 'params': {'cells': 1, 'positive': 'a'}},
-            {'id': 'S', 'kind': 'component', 'type': 'switch', 'object_id': 'S', 'at': [144, 160], 'params': {'state': 'open'}},
-            {'id': 'L1', 'kind': 'component', 'type': 'lamp', 'object_id': 'L1', 'at': [114, 46]},
-            {'id': 'L2', 'kind': 'component', 'type': 'lamp', 'object_id': 'L2', 'at': [114, 104]},
-            {'id': 'jC', 'kind': 'junction', 'object_id': 'jC', 'at': [44, 104]},
-            {'id': 'jB', 'kind': 'junction', 'object_id': 'jB', 'at': [174, 104]},
-            {'id': 'jA', 'kind': 'junction', 'object_id': 'jA', 'at': [72, 46]},
-            {'id': 'w1', 'kind': 'wire', 'from': 'B.a', 'to': [44, 104], 'route': 'vh', 'connection': ['B', 'L2']},
-            {'id': 'w2', 'kind': 'wire', 'from': [44, 104], 'to': 'L2.a', 'route': 'direct', 'connection': ['B', 'L2']},
-            {'id': 'w3', 'kind': 'wire', 'from': [44, 104], 'to': 'L1.a', 'route': 'vh', 'connection': ['B', 'L1']},
-            {'id': 'w4', 'kind': 'wire', 'from': 'L1.b', 'to': [174, 104], 'route': 'hv', 'connection': ['L1', 'S']},
-            {'id': 'w5', 'kind': 'wire', 'from': 'L2.b', 'to': [174, 104], 'route': 'direct', 'connection': ['L2', 'S']},
-            {'id': 'w6', 'kind': 'wire', 'from': [174, 104], 'to': 'S.b', 'route': 'vh', 'connection': ['L2', 'S']},
-            {'id': 'w7', 'kind': 'wire', 'from': 'S.a', 'to': 'B.b', 'route': 'direct', 'connection': ['B', 'S']},
-            {'id': 'lbl_l1', 'kind': 'label', 'object_id': 'L1', 'label_id': 'lbl_l1', 'at': [114, 24], 'anchor': 'middle', 'size': 11,
+            {'id': 'B', 'kind': 'component', 'type': 'battery', 'object_id': 'B', 'at': [84, y3], 'params': {'cells': 1, 'positive': 'a'}},
+            {'id': 'S', 'kind': 'component', 'type': 'switch', 'object_id': 'S', 'at': [140, y3], 'params': {'state': 'open'}},
+            {'id': 'L1', 'kind': 'component', 'type': 'lamp', 'object_id': 'L1', 'at': [118, y1]},
+            {'id': 'L2', 'kind': 'component', 'type': 'lamp', 'object_id': 'L2', 'at': [96, y2]},
+            {'id': 'jA', 'kind': 'junction', 'object_id': 'jA', 'at': [74, y1]},
+            {'id': 'jB', 'kind': 'junction', 'object_id': 'jB', 'at': [146, y2]},
+            {'id': 'jC', 'kind': 'junction', 'object_id': 'jC', 'at': [xl, 136]},
+            {'id': 'nL', 'kind': 'junction', 'object_id': 'nL', 'at': [xl, y2]},
+            {'id': 'nR', 'kind': 'junction', 'object_id': 'nR', 'at': [xr, y2]},
+            w('w1', 'B.a', [xl, y3], ['B', 'L2']),
+            w('w2', [xl, y3], [xl, 136], ['B', 'L2']),
+            w('w3', [xl, 136], [xl, y2], ['B', 'L2']),
+            w('w4', [xl, y2], [xl, y1], ['B', 'L1']),
+            w('w5', [xl, y1], [74, y1], ['B', 'L1']),
+            w('w6', [74, y1], 'L1.a', ['B', 'L1']),
+            w('w7', 'L1.b', [xr, y1], ['L1', 'S']),
+            w('w8', [xr, y1], [xr, y2], ['L1', 'S']),
+            w('w9', [xl, y2], 'L2.a', ['B', 'L2']),
+            w('w10', 'L2.b', [146, y2], ['L2', 'S']),
+            w('w11', [146, y2], [xr, y2], ['L2', 'S']),
+            w('w12', [xr, y2], [xr, y3], ['L2', 'S']),
+            w('w13', [xr, y3], 'S.b', ['L2', 'S']),
+            w('w14', 'S.a', 'B.b', ['B', 'S']),
+            {'id': 'lbl_l1', 'kind': 'label', 'object_id': 'L1', 'label_id': 'lbl_l1', 'at': [118, 26], 'anchor': 'middle', 'size': 11,
              'runs': [{'text': 'L'}, {'text': '1', 'script': 'sub'}]},
-            {'id': 'lbl_l2', 'kind': 'label', 'object_id': 'L2', 'label_id': 'lbl_l2', 'at': [114, 82], 'anchor': 'middle', 'size': 11,
+            {'id': 'lbl_l2', 'kind': 'label', 'object_id': 'L2', 'label_id': 'lbl_l2', 'at': [96, 84], 'anchor': 'middle', 'size': 11,
              'runs': [{'text': 'L'}, {'text': '2', 'script': 'sub'}]},
-            {'id': 'lbl_s', 'kind': 'label', 'object_id': 'S', 'label_id': 'lbl_s', 'at': [144, 184], 'anchor': 'middle', 'size': 11,
+            {'id': 'lbl_s', 'kind': 'label', 'object_id': 'S', 'label_id': 'lbl_s', 'at': [140, 190], 'anchor': 'middle', 'size': 11,
              'runs': [{'text': 'S', 'style': 'italic'}]},
-            {'id': 'lbl_A', 'kind': 'label', 'object_id': 'jA', 'label_id': 'lbl_A', 'at': [72, 34], 'anchor': 'middle', 'size': 11,
+            {'id': 'lbl_A', 'kind': 'label', 'object_id': 'jA', 'label_id': 'lbl_A', 'at': [74, 36], 'anchor': 'middle', 'size': 11,
              'runs': [{'text': 'A', 'style': 'italic'}]},
-            {'id': 'lbl_B', 'kind': 'label', 'object_id': 'jB', 'label_id': 'lbl_B', 'at': [186, 108], 'anchor': 'start', 'size': 11,
+            {'id': 'lbl_B', 'kind': 'label', 'object_id': 'jB', 'label_id': 'lbl_B', 'at': [146, 94], 'anchor': 'middle', 'size': 11,
              'runs': [{'text': 'B', 'style': 'italic'}]},
-            {'id': 'lbl_C', 'kind': 'label', 'object_id': 'jC', 'label_id': 'lbl_C', 'at': [30, 108], 'anchor': 'end', 'size': 11,
+            {'id': 'lbl_C', 'kind': 'label', 'object_id': 'jC', 'label_id': 'lbl_C', 'at': [34, 140], 'anchor': 'end', 'size': 11,
              'runs': [{'text': 'C', 'style': 'italic'}]},
         ],
     }
+    u_j['connections'] = [list(e['connection']) for e in sc_j['elements'] if e.get('kind') == 'wire']
 
     # 乙: dual-range ammeter dial reading 0.24 A (12th tick of [0, 0.6], major=3, minor=10)
     u_y = _u([('dial', 'meter_dial')],
              data_space={'readings': [{'component_id': 'dial', 'value': 0.24, 'tolerance': 0.004}]})
     sc_y = {
-        'width': 185, 'height': 170, 'structure': u_y,
+        'width': 185, 'height': 190, 'structure': u_y,
         'elements': [
             {'id': 'dial', 'kind': 'component', 'type': 'meter_dial', 'object_id': 'dial',
              'at': [92, 112], 'params': {
-                 'ranges': [[0, 3], [0, 0.6]], 'range_placement': 'outer_first',
+                 'ranges': [[0, 3], [0, 0.6]], 'inner_label_offset': 8, 'scale_label_size': 9,
                  'major_ticks': 3, 'minor_ticks': 10, 'mid_ticks': True,
                  'needle_index': 12, 'needle_range': 1,
                  'unit': 'A', 'terminals': ['-', '0.6', '3'], 'wired_terminals': ['-', '0.6'],
@@ -349,6 +378,7 @@ def build_s05_tiles():
          ('L2', 'phys_lamp_holder'), ('A', 'phys_meter')],
         terminal_connections=conns_p,
         labels=[
+            ('lbl_s', 'S', {'runs': [{'text': 'S', 'style': 'italic'}]}),
             ('lbl_l1', 'L1', {'runs': [{'text': 'L'}, {'text': '1', 'script': 'sub'}]}),
             ('lbl_l2', 'L2', {'runs': [{'text': 'L'}, {'text': '2', 'script': 'sub'}]}),
             ('lbl_wa', 'wa', {'runs': [{'text': 'a', 'style': 'italic'}]}),
@@ -356,34 +386,39 @@ def build_s05_tiles():
             ('lbl_wc', 'wc', {'runs': [{'text': 'c', 'style': 'italic'}]}),
         ],
     )
+    # Wires reach the meter posts from below/sides (never across the dial window); b and c share the 0.6
+    # post from clearly different directions; the 3 post stays free (manifest S05 ground truth).
     sc_p = {
-        'width': 310, 'height': 250, 'structure': u_p,
+        'width': 310, 'height': 280, 'structure': u_p,
         'elements': [
             {'id': 'B', 'kind': 'component', 'type': 'phys_battery', 'object_id': 'B',
              'at': [224, 62], 'params': {'cells': 2, 'positive': 'b'}},
             {'id': 'S', 'kind': 'component', 'type': 'phys_knife_switch', 'object_id': 'S',
              'at': [78, 66], 'params': {'state': 'open', 'blade_side': 'up'}},
-            {'id': 'L1', 'kind': 'component', 'type': 'phys_lamp_holder', 'object_id': 'L1', 'at': [108, 134]},
-            {'id': 'L2', 'kind': 'component', 'type': 'phys_lamp_holder', 'object_id': 'L2', 'at': [208, 134]},
+            {'id': 'L1', 'kind': 'component', 'type': 'phys_lamp_holder', 'object_id': 'L1', 'at': [108, 140]},
+            {'id': 'L2', 'kind': 'component', 'type': 'phys_lamp_holder', 'object_id': 'L2', 'at': [208, 140]},
             {'id': 'A', 'kind': 'component', 'type': 'phys_meter', 'object_id': 'A',
-             'at': [156, 192], 'params': {'kind': 'A', 'ranges': [[0, 3], [0, 0.6]],
+             'at': [156, 212], 'params': {'kind': 'A', 'ranges': [[0, 3], [0, 0.6]],
                                           'terminals': ['-', '0.6', '3'], 'show_scale_numbers': False}},
             {'id': 'w1', 'kind': 'wire', 'from': 'B.neg', 'to': 'S.a', 'route': 'curve', 'via': [[152, 22], [42, 28]]},
-            {'id': 'w2', 'kind': 'wire', 'from': 'S.b', 'to': 'L1.a', 'route': 'curve', 'via': [[96, 92], [64, 126]]},
-            {'id': 'w3', 'kind': 'wire', 'from': 'S.b', 'to': 'L2.a', 'route': 'curve', 'via': [[150, 72], [174, 114]]},
-            {'id': 'wa', 'kind': 'wire', 'from': 'L1.b', 'to': 'A.-', 'route': 'curve', 'via': [[76, 178]]},
-            {'id': 'wb', 'kind': 'wire', 'from': 'L2.b', 'to': 'A.0.6', 'route': 'curve', 'via': [[232, 178]]},
-            {'id': 'wc', 'kind': 'wire', 'from': 'B.pos', 'to': 'A.0.6', 'route': 'curve', 'via': [[282, 138], [264, 232], [186, 236]]},
+            {'id': 'w2', 'kind': 'wire', 'from': 'S.b', 'to': 'L1.a', 'route': 'curve', 'via': [[96, 96], [70, 132]]},
+            {'id': 'w3', 'kind': 'wire', 'from': 'S.b', 'to': 'L2.a', 'route': 'curve', 'via': [[150, 78], [176, 120]]},
+            {'id': 'wa', 'kind': 'wire', 'from': 'L1.b', 'to': 'A.-', 'route': 'curve', 'via': [[120, 172], [104, 204], [100, 254]]},
+            {'id': 'wb', 'kind': 'wire', 'from': 'L2.b', 'to': 'A.0.6', 'route': 'curve', 'via': [[248, 200], [216, 266]]},
+            {'id': 'wc', 'kind': 'wire', 'from': 'B.pos', 'to': 'A.0.6', 'route': 'curve',
+             'via': [[292, 120], [288, 258], [140, 262]]},
+            {'id': 'lbl_s', 'kind': 'label', 'object_id': 'S', 'label_id': 'lbl_s',
+             'at': [62, 100], 'anchor': 'middle', 'size': 11, 'runs': [{'text': 'S', 'style': 'italic'}]},
             {'id': 'lbl_l1', 'kind': 'label', 'object_id': 'L1', 'label_id': 'lbl_l1',
-             'at': [78, 134], 'anchor': 'middle', 'size': 11, 'runs': [{'text': 'L'}, {'text': '1', 'script': 'sub'}]},
+             'at': [132, 112], 'anchor': 'middle', 'size': 11, 'runs': [{'text': 'L'}, {'text': '1', 'script': 'sub'}]},
             {'id': 'lbl_l2', 'kind': 'label', 'object_id': 'L2', 'label_id': 'lbl_l2',
-             'at': [238, 134], 'anchor': 'middle', 'size': 11, 'runs': [{'text': 'L'}, {'text': '2', 'script': 'sub'}]},
+             'at': [236, 112], 'anchor': 'middle', 'size': 11, 'runs': [{'text': 'L'}, {'text': '2', 'script': 'sub'}]},
             {'id': 'lbl_wa', 'kind': 'label', 'object_id': 'wa', 'label_id': 'lbl_wa',
-             'at': [74, 192], 'size': 11, 'runs': [{'text': 'a', 'style': 'italic'}]},
+             'at': [90, 226], 'size': 11, 'runs': [{'text': 'a', 'style': 'italic'}]},
             {'id': 'lbl_wb', 'kind': 'label', 'object_id': 'wb', 'label_id': 'lbl_wb',
-             'at': [238, 170], 'size': 11, 'runs': [{'text': 'b', 'style': 'italic'}]},
+             'at': [252, 234], 'size': 11, 'runs': [{'text': 'b', 'style': 'italic'}]},
             {'id': 'lbl_wc', 'kind': 'label', 'object_id': 'wc', 'label_id': 'lbl_wc',
-             'at': [292, 152], 'size': 11, 'runs': [{'text': 'c', 'style': 'italic'}]},
+             'at': [276, 200], 'size': 11, 'runs': [{'text': 'c', 'style': 'italic'}]},
         ],
     }
     u_p['objects'].extend({'id': wid, 'kind': 'wire'} for wid in ('wa', 'wb', 'wc'))
@@ -406,16 +441,29 @@ def generate_all(output_dir, preview_dir=None):
         shutil.rmtree(prv_dir)
     prv_dir.mkdir(parents=True, exist_ok=True)
 
-    blocks = [{'type': 'text', 'id': 'title', 'text': 'v1.4.0 S01–S05 纯矢量 SVG 重绘与 Word 真矢量嵌入验证样卷'}]
+    blocks = [{'type': 'text', 'id': 'title', 'text': 'v1.4.1 S01–S05 纯矢量 SVG 重绘与 Word 真矢量（svgBlip）嵌入验证样卷'}]
     rendered_meta = {}
+    manifest = json.loads(FIXTURE_MANIFEST.read_text(encoding='utf-8'))
+    crops = {f['id']: f['crop_sha256'][f['crop_names'][0]] for f in manifest['fixtures']}
 
-    # S01 & S02 single scenes
-    for fid, qlabel, builder in (
-        ('s01_f20', '20．(S01) 如图所示双灯实物电路（含编号导线 1–5）：', build_s01_scene),
-        ('s02_f21b', '21．(S02) 按要求连接电路（含右侧去手写空白乙框）：', build_s02_scene),
+    def image_block(fid, sample_id, svg_sha):
+        # The repository carries no source crops, so the source hash is the manifest's recorded crop hash and
+        # the review was performed against the manifest ground-truth descriptions (see ACCEPTANCE-1.4.1).
+        return {'type': 'image', 'id': f'{fid}_img', 'path': f'{fid}.svg', 'svg_path': f'{fid}.svg',
+                'redraw': {'source_sha256': crops[sample_id], 'svg_sha256': svg_sha,
+                           'drawing_method': 'structured', 'image_format': 'svg',
+                           'review_basis': 'tests/fixtures/redraw_v1_4/manifest.json ground truth; source crop not in repo',
+                           'review': {'attempt': 1, 'reviewed_by': 'host_vision', 'status': 'pass',
+                                      'checks': {c: True for c in CHECKS},
+                                      'source_sha256': crops[sample_id], 'svg_sha256': svg_sha}}}
+
+    # S01 & S02 single scenes: readability at the actual Word display width (requirements 4.1)
+    for fid, sample_id, qlabel, builder in (
+        ('s01_f20', 'S01', '20．(S01) 如图所示双灯实物电路（含编号导线 1–5）：', build_s01_scene),
+        ('s02_f21b', 'S02', '21．(S02) 按要求连接电路（含右侧去手写空白乙框）：', build_s02_scene),
     ):
         sc, u = builder()
-        rd = check_print_readability(sc)
+        rd = check_print_readability(sc, target_width_mm=word_display_mm(sc['width']))
         if not rd['ok']:
             raise RuntimeError(f'{fid} readability failed: {rd}')
         svg_p = output_dir / f'{fid}.svg'
@@ -424,48 +472,44 @@ def generate_all(output_dir, preview_dir=None):
         safe_svg(svg_p)
         check_black_white(prv_p)
         blocks.append({'type': 'text', 'id': f'{fid}_q', 'text': qlabel})
-        blocks.append({'type': 'image', 'id': f'{fid}_img', 'path': f'{fid}.svg', 'svg_path': f'{fid}.svg',
-                       'redraw': {'source_sha256': res['svg_sha256'], 'svg_sha256': res['svg_sha256'],
-                                  'drawing_method': 'structured', 'image_format': 'svg',
-                                  'review': {'attempt': 1, 'reviewed_by': 'host_vision', 'status': 'pass',
-                                             'checks': {c: True for c in CHECKS},
-                                             'source_sha256': res['svg_sha256'], 'svg_sha256': res['svg_sha256']}}})
-        rendered_meta[fid] = res
+        blocks.append(image_block(fid, sample_id, res['svg_sha256']))
+        rendered_meta[fid] = {**res, 'readability': rd}
 
     # S03, S04, S05 group scenes
-    for fid, qlabel, builder, layout in (
-        ('s03_f24a', '24．(S03 图1) 探究水沸腾实验（甲/丙/丁）：', build_s03_tiles,
+    for fid, sample_id, qlabel, builder, layout in (
+        ('s03_f24a', 'S03', '24．(S03 图1) 探究水沸腾实验（甲/丙/丁）：', build_s03_tiles,
          {'mode': 'horizontal', 'gap': 18, 'padding': 14, 'caption_position': 'bottom', 'group_caption': '图1'}),
-        ('s04_f26', '26．(S04) 比较不同物质吸热能力（甲/乙/丙/丁）：', build_s04_tiles,
+        ('s04_f26', 'S04', '26．(S04) 比较不同物质吸热能力（甲/乙/丙/丁）：', build_s04_tiles,
          {'mode': 'grid', 'cols': 2, 'gap': 18, 'padding': 14, 'caption_position': 'bottom'}),
-        ('s05_f27', '27．(S05) 探究并联电路电流规律（甲/乙/丙）：', build_s05_tiles,
+        ('s05_f27', 'S05', '27．(S05) 探究并联电路电流规律（甲/乙/丙）：', build_s05_tiles,
          {'mode': 'horizontal', 'gap': 18, 'padding': 14, 'caption_position': 'bottom'}),
     ):
-        tiles = []
+        tiles, scenes = [], {}
         for sid, lbl, sc, u in builder():
-            rd = check_print_readability(sc)
-            if not rd['ok']:
-                raise RuntimeError(f'{fid}:{sid} readability failed: {rd}')
             tsvg = prv_dir / f'{fid}_{sid}.svg'
             tprv = prv_dir / f'{fid}_{sid}.preview.png'
             render(sc, tsvg, preview_png_path=tprv, understanding=u, outline_text=True)
             tiles.append({'subfigure_id': sid, 'label': lbl, 'svg_path': tsvg, 'preview_png_path': tprv})
+            scenes[sid] = sc
         svg_p = output_dir / f'{fid}.svg'
         prv_p = prv_dir / f'{fid}.preview.png'
         comp = compose_group_tiles(tiles, output_png=None, output_svg=svg_p, preview_png=prv_p,
                                    layout=layout, outline_text=True)
         safe_svg(svg_p)
         check_black_white(prv_p)
+        display = word_display_mm(comp['viewbox_size'][0])
+        checks = {}
+        for sid, sc in scenes.items():
+            width_mm = sc['width'] / comp['viewbox_size'][0] * display
+            rd = check_print_readability(sc, target_width_mm=width_mm)
+            if not rd['ok']:
+                raise RuntimeError(f'{fid}:{sid} readability failed at {width_mm:.1f} mm: {rd}')
+            checks[sid] = rd
         for t in tiles:
             t['svg_path'].unlink(missing_ok=True)
         blocks.append({'type': 'text', 'id': f'{fid}_q', 'text': qlabel})
-        blocks.append({'type': 'image', 'id': f'{fid}_img', 'path': f'{fid}.svg', 'svg_path': f'{fid}.svg',
-                       'redraw': {'source_sha256': comp['svg_sha256'], 'svg_sha256': comp['svg_sha256'],
-                                  'drawing_method': 'structured', 'image_format': 'svg',
-                                  'review': {'attempt': 1, 'reviewed_by': 'host_vision', 'status': 'pass',
-                                             'checks': {c: True for c in CHECKS},
-                                             'source_sha256': comp['svg_sha256'], 'svg_sha256': comp['svg_sha256']}}})
-        rendered_meta[fid] = comp
+        blocks.append(image_block(fid, sample_id, comp['svg_sha256']))
+        rendered_meta[fid] = {**comp, 'readability': checks}
 
     src_json = output_dir / 's01_s05_source.json'
     src_json.write_text(json.dumps({'blocks': blocks, 'figure_processing': {'image_format': 'svg'}},

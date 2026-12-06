@@ -136,7 +136,7 @@ python -X utf8 <skill-dir>/scripts/figure_workflow.py generate source.json --ima
 
 ## 最终输出
 
-完成后的 figures-reviewed.json 可交给原 export_page.py／export_docx.py；未完成 figure_task 会被导出器拒绝。文件模式 HTML／Markdown 默认引用并复制自包含 `.svg`（`both` 模式同时附带 `.png`）。Word 默认采用真矢量 `.svg` OOXML 嵌入（`word/media/*.svg`，不生成冗余 PNG），居中且保持原有比例及分页关联，同时兼容未带 `image_format` 的历史 1.3.0 PNG 台账。
+完成后的 figures-reviewed.json 可交给原 export_page.py／export_docx.py；未完成 figure_task 会被导出器拒绝。文件模式 HTML／Markdown 默认引用并复制自包含 `.svg`（`both` 模式同时附带 `.png`）。Word 默认按 OOXML 标准真矢量嵌入：主 `<a:blip>` 指向导出时在内存生成、只存在于 `.docx` 包内的 PNG 回退，`asvg:svgBlip` 扩展指向已验收 `.svg`（磁盘与交付目录不产生重绘 PNG），居中且保持原有比例及分页关联，同时兼容未带 `image_format` 的历史 1.3.0 PNG 台账。图组的 PNG（显式输出、内部预览与补导）一律由同一矢量合成树栅格化，与 SVG 同源。
 
 Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确要 Word 不再询问；图片选择“是”不授权 Word。SVG 仍为可编辑矢量文件，Word 嵌入 PNG 不宣称为 Word 原生绘图对象。内部 ledger、源码理解、哈希及失败报告不混入学生正文，只有实际无法重绘位置需简短说明。
 
@@ -171,11 +171,11 @@ Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确�
 
 ### 实物器材组件与三项专项校验
 
-`figure_components.py`（模板版本 `1.4.0`）提供初中物理高频实物器材、模板克隆与数据空间绘图能力：
+`figure_components.py`（模板版本 `1.4.1`）提供初中物理高频实物器材、模板克隆与数据空间绘图能力：
 
-- **实物电学组件（1.4.0 精修）**：`meter_dial`（双量程内外圈、第 5 格半主刻度、中央正体单位、双圆接线柱与引线柱标注）、`phys_meter`（默认 `show_scale_numbers=False` 清爽刻度表头）、`phys_knife_switch`（扁平绝缘底座与断开触点间隙 `gap_box`）、`phys_lamp_holder`（带 `keepout_circles` 防撞保护）、`phys_battery`（支持 `arrangement="vertical_parallel"` 双节竖置串联与 `style="accumulator"` 三节蓄电池）、`phys_rheostat`、`phys_rotary_rheostat`、`phys_resistor`、`binding_post`。
-- **实验器材与模板克隆**：`beaker` 新增 `spout`（左尖嘴）、`water_ticks`（水纹虚线）与 `lid`（双孔硬纸板盖与 `steam` 水蒸气）；`alcohol_lamp` 新增 `fuel` 侧标锚点；`iron_stand` 新增 `ring_rx`、`shelf_y`、`hanger`；场景支持 `templates` + `kind:"instance"`（同组实验装置一键克隆复用）。
-- **严格校验与防碰撞**：`meter_dial`／`phys_meter` 强制读数容差 `< 0.5 * min_division` 并核对 `wired_terminals` 与当前读数量程一致；`check_print_readability()` 同步检查标注-图元几何碰撞；`enforce_key_facts=True` 在新任务生成期校验电路连接、仪表读数与坐标关键点事实完整性。
+- **实物电学组件（1.4.0 精修）**：`meter_dial`（默认 `range_placement:auto` 大量程外圈、小量程内圈，第 5 格半主刻度，正体单位置于转轴下方、不被指针穿过，`inner_label_offset`／`scale_label_size` 可调，双圆接线柱与引线柱标注）、`phys_meter`（默认 `show_scale_numbers=False`，单位字母在转轴下方，接线柱名称在柱上方面板内，视窗为导线禁区；导线从下方或侧面接入接线柱）、`phys_knife_switch`（扁平绝缘底座与断开触点间隙 `gap_box`）、`phys_lamp_holder`（玻璃泡与底座均为导线禁区）、`phys_battery`（`arrangement="vertical_series"` 竖置干电池正极帽均朝上、前一节底部跨接后一节正极帽；`vertical_parallel` 为交替朝向画法；`style="accumulator"` 三节蓄电池；负号为 U+2212）、`phys_rheostat`、`phys_rotary_rheostat`、`phys_resistor`、`binding_post`。
+- **实验器材与模板克隆**：`beaker` 新增 `spout`（左尖嘴）、`water_ticks`（水纹虚线）与 `lid`（双孔硬纸板盖与 `steam` 水蒸气）；`alcohol_lamp` 新增 `fuel` 侧标锚点；`iron_stand` 以 x = 0 为装置轴同轴装配（铁圈、石棉网、烧杯、酒精灯、挂钩、铁夹居中），立杆 `rod_x`（默认 -58）与 `rod_top` 可调，底座上沿锚点 `base_top` 供酒精灯放置；`beaker.lid.holes` 支持多孔（`kind:"thermometer"` 表示温度计穿孔）；场景支持 `templates` + `kind:"instance"`（同组实验装置一键克隆复用）。
+- **严格校验与防碰撞**：`meter_dial`／`phys_meter` 强制读数容差 `< 0.5 * min_division` 并核对 `wired_terminals` 与当前读数量程一致；`check_print_readability()` 按等效纸面宽度检查主标注 ≥ 1.8 mm、上下标与 `small` 小字 ≥ 1.3 mm、线宽 ≥ 0.12 mm，并要求标注与其他标注、导线、轮廓、接线柱净空 ≥ 0.25 × 字号（组件文字对指针不豁免）；展开时校验器材防穿插（立杆/支臂不穿入容器与酒精灯、火焰不穿入石棉网或铁圈、灯不沉入底座）、`monotonic_radius` 气泡须在液面下、共端导线 6 单位处夹角 ≥ 12°（或重合 < 15%）；`enforce_key_facts=True` 在新任务生成期校验电路连接、仪表读数与坐标关键点事实完整性。
 - **局部返修矢量不变性**：`svg` 模式下局部返修除内部预览像素比对外，执行 `verify_unchanged_svg_regions()` 校验未修改子图 `<g data-subfigure-id>` 几何与尺寸一致。
 
 ### 交付后局部返修与打印可读性

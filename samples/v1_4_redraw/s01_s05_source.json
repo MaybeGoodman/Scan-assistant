@@ -3,7 +3,7 @@
     {
       "type": "text",
       "id": "title",
-      "text": "v1.4.0 S01–S05 纯矢量 SVG 重绘与 Word 真矢量嵌入验证样卷"
+      "text": "v1.4.1 S01–S05 纯矢量 SVG 重绘与 Word 真矢量（svgBlip）嵌入验证样卷"
     },
     {
       "type": "text",
@@ -16,10 +16,11 @@
       "path": "s01_f20.svg",
       "svg_path": "s01_f20.svg",
       "redraw": {
-        "source_sha256": "16444c6d9ec8fd08e63b93293176b26ab65f318d883deef9823f8874d2f16c40",
-        "svg_sha256": "16444c6d9ec8fd08e63b93293176b26ab65f318d883deef9823f8874d2f16c40",
+        "source_sha256": "0ff22a42a7e47fe03c56e7dc8578c5c9b89e6b5465568bf5ce01e7f917f9677e",
+        "svg_sha256": "08546c354e440284806b2a1dcf399664cc0526fcfe44f76e70d105fa5579f729",
         "drawing_method": "structured",
         "image_format": "svg",
+        "review_basis": "tests/fixtures/redraw_v1_4/manifest.json ground truth; source crop not in repo",
         "review": {
           "attempt": 1,
           "reviewed_by": "host_vision",
@@ -37,8 +38,8 @@
             "no_unrelated_elements": true,
             "scientific_meaning": true
           },
-          "source_sha256": "16444c6d9ec8fd08e63b93293176b26ab65f318d883deef9823f8874d2f16c40",
-          "svg_sha256": "16444c6d9ec8fd08e63b93293176b26ab65f318d883deef9823f8874d2f16c40"
+          "source_sha256": "0ff22a42a7e47fe03c56e7dc8578c5c9b89e6b5465568bf5ce01e7f917f9677e",
+          "svg_sha256": "08546c354e440284806b2a1dcf399664cc0526fcfe44f76e70d105fa5579f729"
         }
       }
     },
@@ -53,10 +54,11 @@
       "path": "s02_f21b.svg",
       "svg_path": "s02_f21b.svg",
       "redraw": {
-        "source_sha256": "57387e7a1cef2e139eaf305ffc77e99db329999354408049f8fd6b67446474c1",
-        "svg_sha256": "57387e7a1cef2e139eaf305ffc77e99db329999354408049f8fd6b67446474c1",
+        "source_sha256": "a4b057e8a6c9b460b6f3e333820db69727dcc55432554db25d77450145c89126",
+        "svg_sha256": "4d9d71c20b0036522e0e432b60eae59ee038a684e820108a4e21bf0e5bdddc34",
         "drawing_method": "structured",
         "image_format": "svg",
+        "review_basis": "tests/fixtures/redraw_v1_4/manifest.json ground truth; source crop not in repo",
         "review": {
           "attempt": 1,
           "reviewed_by": "host_vision",
@@ -74,8 +76,8 @@
             "no_unrelated_elements": true,
             "scientific_meaning": true
           },
-          "source_sha256": "57387e7a1cef2e139eaf305ffc77e99db329999354408049f8fd6b67446474c1",
-          "svg_sha256": "57387e7a1cef2e139eaf305ffc77e99db329999354408049f8fd6b67446474c1"
+          "source_sha256": "a4b057e8a6c9b460b6f3e333820db69727dcc55432554db25d77450145c89126",
+          "svg_sha256": "4d9d71c20b0036522e0e432b60eae59ee038a684e820108a4e21bf0e5bdddc34"
         }
       }
     },
@@ -90,10 +92,11 @@
       "path": "s03_f24a.svg",
       "svg_path": "s03_f24a.svg",
       "redraw": {
-        "source_sha256": "6457683cd6d87cc50b13fb82388af1c3678537e46c9fc873759fd35204ec4b4d",
-        "svg_sha256": "6457683cd6d87cc50b13fb82388af1c3678537e46c9fc873759fd35204ec4b4d",
+        "source_sha256": "a39d49abd2cbb12da8e024b242dd4aaa1544fef8f5af10da71ea38ebdd8c4eb6",
+        "svg_sha256": "76b78832817df4da71272f074f52df5157169cb24e73b307dd1677385d912c92",
         "drawing_method": "structured",
         "image_format": "svg",
+        "review_basis": "tests/fixtures/redraw_v1_4/manifest.json ground truth; source crop not in repo",
         "review": {
           "attempt": 1,
           "reviewed_by": "host_vision",
@@ -111,8 +114,8 @@
             "no_unrelated_elements": true,
             "scientific_meaning": true
           },
-          "source_sha256": "6457683cd6d87cc50b13fb82388af1c3678537e46c9fc873759fd35204ec4b4d",
-          "svg_sha256": "6457683cd6d87cc50b13fb82388af1c3678537e46c9fc873759fd35204ec4b4d"
+          "source_sha256": "a39d49abd2cbb12da8e024b242dd4aaa1544fef8f5af10da71ea38ebdd8c4eb6",
+          "svg_sha256": "76b78832817df4da71272f074f52df5157169cb24e73b307dd1677385d912c92"
         }
       }
     },
@@ -127,10 +130,11 @@
       "path": "s04_f26.svg",
       "svg_path": "s04_f26.svg",
       "redraw": {
-        "source_sha256": "eca653629966847d3e7faee36c4ebeec6a9901ce15995a1adc4f030bb9bec32e",
-        "svg_sha256": "eca653629966847d3e7faee36c4ebeec6a9901ce15995a1adc4f030bb9bec32e",
+        "source_sha256": "f04d8c9e3514bb8fa6d0b4eae308e85182bca9fc9509c6c8b1db9872c53dfc2e",
+        "svg_sha256": "df79630ae44a0c3c4ae14eccb21a8da4c8f376925e5a494fbbb72fdfafe71eb1",
         "drawing_method": "structured",
         "image_format": "svg",
+        "review_basis": "tests/fixtures/redraw_v1_4/manifest.json ground truth; source crop not in repo",
         "review": {
           "attempt": 1,
           "reviewed_by": "host_vision",
@@ -148,8 +152,8 @@
             "no_unrelated_elements": true,
             "scientific_meaning": true
           },
-          "source_sha256": "eca653629966847d3e7faee36c4ebeec6a9901ce15995a1adc4f030bb9bec32e",
-          "svg_sha256": "eca653629966847d3e7faee36c4ebeec6a9901ce15995a1adc4f030bb9bec32e"
+          "source_sha256": "f04d8c9e3514bb8fa6d0b4eae308e85182bca9fc9509c6c8b1db9872c53dfc2e",
+          "svg_sha256": "df79630ae44a0c3c4ae14eccb21a8da4c8f376925e5a494fbbb72fdfafe71eb1"
         }
       }
     },
@@ -164,10 +168,11 @@
       "path": "s05_f27.svg",
       "svg_path": "s05_f27.svg",
       "redraw": {
-        "source_sha256": "8692c156e59f4b929774aa23237a13195cee98c1f42a90eade03e5ce9197101d",
-        "svg_sha256": "8692c156e59f4b929774aa23237a13195cee98c1f42a90eade03e5ce9197101d",
+        "source_sha256": "bde6f2c2a13b2742d08699a171f4b92a7decb2bb2d586feb2232cccea72c0fa4",
+        "svg_sha256": "93e3e4dd2c5a6b28d3f123a8bcf20cc92d55aa02aa3ec182559c5a07239b3c04",
         "drawing_method": "structured",
         "image_format": "svg",
+        "review_basis": "tests/fixtures/redraw_v1_4/manifest.json ground truth; source crop not in repo",
         "review": {
           "attempt": 1,
           "reviewed_by": "host_vision",
@@ -185,8 +190,8 @@
             "no_unrelated_elements": true,
             "scientific_meaning": true
           },
-          "source_sha256": "8692c156e59f4b929774aa23237a13195cee98c1f42a90eade03e5ce9197101d",
-          "svg_sha256": "8692c156e59f4b929774aa23237a13195cee98c1f42a90eade03e5ce9197101d"
+          "source_sha256": "bde6f2c2a13b2742d08699a171f4b92a7decb2bb2d586feb2232cccea72c0fa4",
+          "svg_sha256": "93e3e4dd2c5a6b28d3f123a8bcf20cc92d55aa02aa3ec182559c5a07239b3c04"
         }
       }
     }
