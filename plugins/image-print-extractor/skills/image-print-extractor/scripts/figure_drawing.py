@@ -219,7 +219,8 @@ def validate_scene(scene, understanding=None):
     ids = set()
     allowed = {'id', 'kind', 'object_id', 'points', 'center', 'radius', 'rx', 'ry', 'at', 'width',
                'height', 'start', 'end', 'fill', 'stroke_width', 'dash', 'arrow', 'text', 'runs',
-               'size', 'anchor', 'label_id', 'connection', 'symbol', 'style'}
+               'size', 'anchor', 'label_id', 'connection', 'symbol', 'style', 'small', 'avoid_needle',
+               'leader_for'}
     for element in elements:
         if not isinstance(element, dict) or set(element) - allowed:
             extra = sorted(set(element) - allowed) if isinstance(element, dict) else []
@@ -704,6 +705,13 @@ def _build_svg_tree(scene, font_path, *, outline_text=True):
     return root, font_fallback
 
 
+def _png_scale(w, h, scale, target_width_mm=None):
+    """Integer px-per-unit: >= scale, >= MIN_PNG and >= the print width (default 80 mm) at 300 dpi."""
+    width_mm = number(target_width_mm) if target_width_mm is not None else SINGLE_PRINT_WIDTH_MM
+    req_px = math.ceil(width_mm / 25.4 * 300)
+    return max(scale, math.ceil(MIN_PNG[0] / w), math.ceil(MIN_PNG[1] / h), math.ceil(req_px / w))
+
+
 def render(scene, svg_path=None, png_path=None, *, preview_png_path=None, understanding=None, scale=3,
            font_path=None, outline_text=True, target_width_mm=None):
     """Expand & validate once, then emit SVG and/or supersampled PNG from the single expanded scene."""
@@ -716,10 +724,7 @@ def render(scene, svg_path=None, png_path=None, *, preview_png_path=None, unders
         raise ValueError('PNG scale must be 2 to 6')
     w, h = scene['width'], scene['height']
     # Small valid canvases are upscaled to reach MIN_PNG; explicit target_width_mm honours >= 300 DPI.
-    eff_scale = max(scale, math.ceil(MIN_PNG[0] / w), math.ceil(MIN_PNG[1] / h))
-    if target_width_mm is not None:
-        req_px = math.ceil(number(target_width_mm) / 25.4 * 300)
-        eff_scale = max(eff_scale, math.ceil(req_px / w))
+    eff_scale = _png_scale(w, h, scale, target_width_mm)
 
     svg_p = Path(svg_path) if svg_path is not None else None
     png_p = Path(png_path) if png_path is not None else None
@@ -775,9 +780,7 @@ def render_to_png_bytes(scene, *, understanding=None, scale=3, font_path=None, t
     scene = expand_scene(scene, understanding=understanding, font_path=font_path)
     scene = deepcopy(validate_scene(scene, understanding))
     w, h = scene['width'], scene['height']
-    eff_scale = max(scale, math.ceil(MIN_PNG[0] / w), math.ceil(MIN_PNG[1] / h))
-    if target_width_mm is not None:
-        eff_scale = max(eff_scale, math.ceil(math.ceil(number(target_width_mm) / 25.4 * 300) / w))
+    eff_scale = _png_scale(w, h, scale, target_width_mm)
     image, _ = _draw_scene_raster(scene, eff_scale, font_path, supersample=3)
     buf = BytesIO()
     dpi = 100 * eff_scale
@@ -903,29 +906,68 @@ def _svg_dimensions(svg_path):
     return float(root.attrib['width']), float(root.attrib['height']), root
 
 
-def check_print_readability(scene, *, font_path=None, target_width_mm=80.0, min_label_mm=1.3, min_stroke_mm=0.10):
-    """Deterministic print-readability check at equivalent print width (V1.1 5.3 / 1.4.0 4.1)."""
-    from figure_components import check_label_element_collisions, check_label_overlaps, expand_scene
+PRINT_MIN_LABEL_MM = 1.8        # main labels at equivalent print width (requirements 4.1)
+PRINT_MIN_SMALL_LABEL_MM = 1.3  # sub/superscripts and dial / tick numbers
+PRINT_MIN_STROKE_MM = 0.12
+LABEL_CLEARANCE_RATIO = 0.25
+GROUP_PRINT_WIDTH_MM = 150.0
+SINGLE_PRINT_WIDTH_MM = 80.0
+
+
+def check_print_readability(scene, *, font_path=None, target_width_mm=SINGLE_PRINT_WIDTH_MM,
+                            min_label_mm=PRINT_MIN_LABEL_MM, min_small_label_mm=PRINT_MIN_SMALL_LABEL_MM,
+                            min_stroke_mm=PRINT_MIN_STROKE_MM, clearance_ratio=LABEL_CLEARANCE_RATIO):
+    """Deterministic print-readability check at equivalent print width (requirements 4.1).
+
+    Main labels >= 1.8 mm, sub/superscripts and labels flagged ``small`` (dial/tick numbers) >= 1.3 mm,
+    thinnest drawn stroke >= 0.12 mm, and every label keeps >= 0.25 × its font size of clear space from
+    other labels and from every wire/curve/outline/terminal.
+    """
+    from figure_components import check_label_element_collisions, check_label_overlaps, expand_scene, label_ink_box
     expanded = expand_scene(scene, font_path=font_path)
     width = number(expanded['width'])
     mm_per_unit = target_width_mm / width
     labels = [e for e in expanded['elements'] if isinstance(e, dict) and e.get('kind') == 'label']
-    min_size = min((number(e.get('size', 18)) for e in labels), default=None)
-    min_mm = round(min_size * mm_per_unit, 2) if min_size is not None else None
-    non_labels = [e for e in expanded['elements'] if isinstance(e, dict) and e.get('kind') != 'label']
-    min_stroke = min((number(e.get('stroke_width', 1.5)) for e in non_labels), default=None)
-    min_stroke_actual_mm = round(min_stroke * mm_per_unit, 3) if min_stroke is not None else None
-    overlaps = check_label_overlaps(expanded['elements'], font_path=font_path)
-    collisions = check_label_element_collisions(expanded['elements'], font_path=font_path)
     issues = []
+    small_sizes, main_sizes = [], []
+    for e in labels:
+        size = number(e.get('size', 18))
+        (small_sizes if e.get('small') else main_sizes).append((size, e['id']))
+        if any(run.get('script', 'normal') != 'normal' for run in label_runs(e)):
+            small_sizes.append((size * SUB_SCALE, e['id']))
+    min_main = min(main_sizes, default=None)
+    min_small = min(small_sizes, default=None)
+    min_mm = round(min(s for s, _ in main_sizes + small_sizes) * mm_per_unit, 2) if labels else None
+    if min_main is not None and min_main[0] * mm_per_unit < min_label_mm - 1e-9:
+        issues.append(f'标注 {min_main[1]} 在 {target_width_mm:g} mm 宽度下字高仅 {min_main[0] * mm_per_unit:.2f} mm'
+                      f'（主标注阈值 {min_label_mm:g} mm）')
+    if min_small is not None and min_small[0] * mm_per_unit < min_small_label_mm - 1e-9:
+        issues.append(f'标注 {min_small[1]} 的上下标/表盘小字在 {target_width_mm:g} mm 宽度下仅 '
+                      f'{min_small[0] * mm_per_unit:.2f} mm（阈值 {min_small_label_mm:g} mm）')
+    drawn = [e for e in expanded['elements'] if isinstance(e, dict) and e.get('kind') != 'label'
+             and number(e.get('stroke_width', 1.5)) > 0]
+    thinnest = min(drawn, key=lambda e: number(e.get('stroke_width', 1.5)), default=None)
+    min_stroke_actual_mm = round(number(thinnest.get('stroke_width', 1.5)) * mm_per_unit, 3) if thinnest else None
+    if min_stroke_actual_mm is not None and min_stroke_actual_mm < min_stroke_mm - 1e-9:
+        issues.append(f'最细线条 {thinnest["id"]} 在 {target_width_mm:g} mm 宽度下仅 {min_stroke_actual_mm:.3f} mm'
+                      f'（低于 {min_stroke_mm:g} mm 阈值）')
+    overlaps = check_label_overlaps(expanded['elements'], font_path=font_path)
+    boxes = {e['id']: (label_ink_box(e, font_path), number(e.get('size', 18))) for e in labels}
+    ids = list(boxes)
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            (ba, sa), (bb, sb) = boxes[a], boxes[b]
+            pad = clearance_ratio * min(sa, sb)
+            if ba[0] - pad < bb[2] and ba[2] + pad > bb[0] and ba[1] - pad < bb[3] and ba[3] + pad > bb[1]:
+                if (a, b) not in overlaps and (b, a) not in overlaps:
+                    overlaps.append((a, b))
+    collisions = check_label_element_collisions(expanded['elements'], font_path=font_path,
+                                                clearance_ratio=clearance_ratio, details=True)
     if overlaps:
-        issues.append(f'存在重叠标注：{overlaps}')
+        issues.append(f'标注之间重叠或净空不足：{overlaps}')
     if collisions:
-        issues.append(f'标注与线条/器材重叠：{collisions}')
-    if min_mm is not None and min_mm < min_label_mm:
-        issues.append(f'最小标注在 {target_width_mm:g} mm 宽度下仅 {min_mm:.2f} mm（低于 {min_label_mm:g} mm 阈值）')
-    if min_stroke_actual_mm is not None and min_stroke_actual_mm < min_stroke_mm:
-        issues.append(f'最细线条在 {target_width_mm:g} mm 宽度下仅 {min_stroke_actual_mm:.3f} mm（低于 {min_stroke_mm:g} mm 阈值）')
+        issues.append('标注与线条/器材净空不足（需 ≥ %g×字号）：%s' % (
+            clearance_ratio, [(c['label'], c['element'], c['gap']) for c in collisions]))
     return {
         'ok': not issues,
         'target_width_mm': target_width_mm,
@@ -933,7 +975,8 @@ def check_print_readability(scene, *, font_path=None, target_width_mm=80.0, min_
         'min_label_mm': min_mm,
         'min_stroke_mm': min_stroke_actual_mm,
         'label_overlaps': overlaps,
-        'label_collisions': collisions,
+        'label_collisions': [(c['label'], c['element']) for c in collisions],
+        'label_collision_details': collisions,
         'issues': issues,
     }
 
@@ -998,26 +1041,27 @@ def _prefix_svg_ids(el, prefix):
     return out
 
 
-def _render_caption_strip(text, width_px, height_px, font_path):
-    ss = 3
-    strip = Image.new('L', (max(1, width_px) * ss, max(1, height_px) * ss), 255)
-    draw = ImageDraw.Draw(strip)
-    font, fallback_font = pick_font(30 * ss, text, font_path=font_path, style='upright')
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    cx = (width_px * ss - tw) // 2
-    cy = 4 * ss
-    draw.text((cx, cy), text, font=font, fill=0)
-    return strip.resize((max(1, width_px), max(1, height_px)), Image.Resampling.BOX).convert('RGB'), fallback_font
+def group_png_width(viewbox_width):
+    """Group PNG width: an integer >= 3 px per scene unit, reaching >= 150 mm at 300 dpi (1772 px)."""
+    ppu = max(3, math.ceil(math.ceil(GROUP_PRINT_WIDTH_MM / 25.4 * 300) / viewbox_width))
+    return round(viewbox_width * ppu)
 
 
 def compose_group_tiles(tiles, output_png=None, *, output_svg=None, preview_png=None, layout=None,
-                        font_path=None, outline_text=True):
-    """Compose subfigure tiles into SVG and/or PNG using a single deterministic grid layout.
+                        font_path=None, outline_text=True, internal_svg=None):
+    """Compose subfigure tiles with one deterministic layout in scene units.
 
-    Returns {'size' | 'size_scene', 'subfigure_regions' | 'subfigure_regions_svg',
-             'svg_sha256' (optional), 'png_sha256' (optional), 'contains_original_fallback': bool}.
+    The vector composite (each subfigure in a translated <g>, outlined captions) is the single source:
+    the SVG is written from it and every PNG (explicit or internal preview) is a rasterization of that
+    same tree, so captions, positions and scale cannot drift between formats (requirements Q01).
+    Raster-only tiles (an authorised original-crop fallback, or a legacy PNG-only tile) are pasted into
+    their region of the rasterized composite; a composite containing an original crop is never written
+    as SVG. PNG width is >= 1772 px (150 mm at 300 dpi) and its dpi keeps 100 scene units = 1 inch.
+
+    Returns {'size', 'viewbox_size', 'subfigure_regions' (px), 'subfigure_regions_svg' (units),
+             'svg_sha256'?, 'png_sha256'?, 'contains_original_fallback'}.
     """
+    from svg_raster import rasterize_svg_bytes
     if not tiles:
         raise ValueError('图组至少需要一个子图分区')
     if output_png is None and output_svg is None and preview_png is None:
@@ -1026,40 +1070,36 @@ def compose_group_tiles(tiles, output_png=None, *, output_svg=None, preview_png=
     mode = layout.get('mode', 'horizontal')
     if mode not in {'horizontal', 'vertical', 'grid'}:
         raise ValueError('图组 layout.mode 只能为 horizontal、vertical 或 grid')
-    gap_px = int(layout.get('gap', 36))
-    padding_px = int(layout.get('padding', 24))
+    unit = 3.0  # layout gap / padding are given in 300-dpi pixels (3 px per scene unit)
+    gap = int(layout.get('gap', 36)) / unit
+    padding = int(layout.get('padding', 24)) / unit
     caption_pos = layout.get('caption_position', 'none')
     if caption_pos not in {'none', 'bottom', 'top'}:
         raise ValueError('图组 layout.caption_position 只能为 none、bottom 或 top')
-    scale = 3.0  # Standard 3x PNG-to-SVG ratio (300 dpi = 100 scene units/inch)
 
     loaded = []
     has_original_fallback = False
     for tile in tiles:
-        raster_src = tile.get('png_path') or tile.get('preview_png_path')
         svg_src = tile.get('svg_path')
-        rgb = None
-        if raster_src is not None and (output_png is not None or preview_png is not None):
+        raster_src = tile.get('png_path') or tile.get('preview_png_path')
+        if svg_src is not None and not tile.get('is_original_fallback'):
+            sw, sh, sub_root = _svg_dimensions(svg_src)
+            image = None
+        elif raster_src is not None:
             with Image.open(Path(raster_src)) as im:
                 im.load()
-                rgb = im.convert('RGB')
-        if svg_src is not None:
-            sw, sh, sub_root = _svg_dimensions(svg_src)
-            pw, ph = (rgb.width, rgb.height) if rgb is not None else (round(sw * scale), round(sh * scale))
-        elif rgb is not None:
-            pw, ph = rgb.width, rgb.height
-            sw, sh = round(pw / scale, 4), round(ph / scale, 4)
-            sub_root = None
+                image = im.convert('RGB')
+            sw, sh, sub_root = round(image.width / unit, 4), round(image.height / unit, 4), None
         else:
             raise ValueError(f'子图 {tile.get("subfigure_id")} 缺少可用的 SVG 或 PNG 资源')
         if tile.get('is_original_fallback'):
             has_original_fallback = True
-        loaded.append({**tile, 'image': rgb, 'w': pw, 'h': ph, 'sw': sw, 'sh': sh, 'sub_root': sub_root})
+        loaded.append({**tile, 'image': image, 'sw': sw, 'sh': sh, 'sub_root': sub_root})
 
     has_captions = caption_pos != 'none' and any(t.get('label') for t in loaded)
-    caption_h_px = 44 if has_captions else 0
+    caption_h = 44 / unit if has_captions else 0.0
     group_caption = str(layout['group_caption']).strip() if layout.get('group_caption') else None
-    group_cap_h = 40 if group_caption else 0
+    group_cap_h = 40 / unit if group_caption else 0.0
     n = len(loaded)
     if mode == 'horizontal':
         cols = n
@@ -1070,126 +1110,114 @@ def compose_group_tiles(tiles, output_png=None, *, output_svg=None, preview_png=
         if cols < 1:
             raise ValueError('layout.cols 必须为正整数')
     rows = math.ceil(n / cols)
-
-    col_w = [0] * cols
-    row_h = [0] * rows
+    col_w, row_h = [0.0] * cols, [0.0] * rows
     for idx, t in enumerate(loaded):
         r, c = divmod(idx, cols)
-        col_w[c] = max(col_w[c], t['w'])
-        row_h[r] = max(row_h[r], t['h'] + caption_h_px)
+        col_w[c] = max(col_w[c], t['sw'])
+        row_h[r] = max(row_h[r], t['sh'] + caption_h)
+    svg_w = round(padding * 2 + sum(col_w) + gap * (cols - 1), 2)
+    svg_h = round(padding * 2 + sum(row_h) + gap * (rows - 1) + group_cap_h, 2)
 
-    total_w = padding_px * 2 + sum(col_w) + gap_px * (cols - 1)
-    total_h = padding_px * 2 + sum(row_h) + gap_px * (rows - 1) + group_cap_h
-    regions_px = {}
-    regions_svg = {}
-    caption_placements = []
-    y_cursor = padding_px
+    regions_svg, captions = {}, []
+    y_cursor = padding
     for r in range(rows):
-        x_cursor = padding_px
+        x_cursor = padding
         for c in range(cols):
             idx = r * cols + c
             if idx >= n:
                 break
             t = loaded[idx]
-            tile_x = x_cursor + (col_w[c] - t['w']) // 2
-            tile_y = y_cursor + (caption_h_px if caption_pos == 'top' else 0) + (row_h[r] - caption_h_px - t['h']) // 2
-            sid = t['subfigure_id']
-            regions_px[sid] = [tile_x, tile_y, t['w'], t['h']]
-            regions_svg[sid] = [round(tile_x / scale, 2), round(tile_y / scale, 2),
-                                round(t['sw'], 2), round(t['sh'], 2)]
-            if caption_h_px and t.get('label'):
-                cy_px = y_cursor if caption_pos == 'top' else (y_cursor + row_h[r] - caption_h_px)
-                caption_placements.append((t, x_cursor, cy_px, col_w[c], tile_x, tile_y))
-            x_cursor += col_w[c] + gap_px
-        y_cursor += row_h[r] + gap_px
+            tx = round(x_cursor + (col_w[c] - t['sw']) / 2, 2)
+            ty = round(y_cursor + (caption_h if caption_pos == 'top' else 0) + (row_h[r] - caption_h - t['sh']) / 2, 2)
+            regions_svg[t['subfigure_id']] = [tx, ty, round(t['sw'], 2), round(t['sh'], 2)]
+            if caption_h and t.get('label'):
+                cy = (ty - 10 / unit) if caption_pos == 'top' else (ty + t['sh'] + 28 / unit)
+                captions.append((t, round(tx + t['sw'] / 2, 2), round(cy, 2)))
+            x_cursor += col_w[c] + gap
+        y_cursor += row_h[r] + gap
 
     out_png_p = Path(output_png) if output_png is not None else None
     prv_png_p = Path(preview_png) if preview_png is not None else None
     out_svg_p = Path(output_svg) if output_svg is not None else None
-    for p in (out_png_p, prv_png_p, out_svg_p):
-        if p is not None and p.exists():
-            raise FileExistsError(p)
+    int_svg_p = Path(internal_svg) if internal_svg is not None else None
+    for p_ in (out_png_p, prv_png_p, out_svg_p, int_svg_p):
+        if p_ is not None and p_.exists():
+            raise FileExistsError(p_)
 
-    svg_w, svg_h = round(total_w / scale, 2), round(total_h / scale, 2)
+    # 1. Single vector source
     font_fallback = False
-    created = []
+    root = ET.Element('{' + SVG + '}svg', {'width': str(svg_w), 'height': str(svg_h), 'viewBox': f'0 0 {svg_w} {svg_h}'})
+    ET.SubElement(root, '{' + SVG + '}rect', {'width': '100%', 'height': '100%', 'fill': 'white'})
+    for t in loaded:
+        if t['sub_root'] is None:
+            continue
+        sid = t['subfigure_id']
+        tx, ty, _, _ = regions_svg[sid]
+        grp = ET.SubElement(root, '{' + SVG + '}g', {'id': f'sub__{sid}', 'data-subfigure-id': sid,
+                                                     'transform': f'translate({tx:g},{ty:g})'})
+        for child in t['sub_root']:
+            if child.tag == '{' + SVG + '}rect' and child.attrib.get('width') == '100%' and child.attrib.get('height') == '100%':
+                continue
+            grp.append(_prefix_svg_ids(child, sid))
+    for t, cx, cy in captions:
+        cap_el = {'id': f'caption__{t["subfigure_id"]}', 'kind': 'label', 'at': [cx, cy], 'size': 12,
+                  'anchor': 'middle', 'text': str(t['label'])}
+        laid = layout_label(cap_el, font_path, 4)
+        font_fallback |= laid['fallback']
+        _append_svg_label(root, cap_el, laid, 4, outline_text=outline_text, elem_id=f'caption__{t["subfigure_id"]}')
+    if group_caption:
+        gcap_el = {'id': 'group_caption', 'kind': 'label',
+                   'at': [round(svg_w / 2, 2), round(svg_h - max(4.0, padding * 0.4), 2)],
+                   'size': 13, 'anchor': 'middle', 'text': group_caption, 'style': 'upright'}
+        glaid = layout_label(gcap_el, font_path, 4)
+        font_fallback |= glaid['fallback']
+        _append_svg_label(root, gcap_el, glaid, 4, outline_text=outline_text, elem_id='group_caption')
+    svg_bytes = ET.tostring(root, encoding='utf-8', xml_declaration=True)
+    safe_svg_bytes(svg_bytes)
+
+    png_w = group_png_width(svg_w)
+    ppu = png_w / svg_w
+    regions_px = {sid: [round(v * ppu) for v in reg] for sid, reg in regions_svg.items()}
     result = {
-        'size': [total_w, total_h],
+        'size': [png_w, round(svg_h * ppu)],
         'viewbox_size': [svg_w, svg_h],
         'subfigure_regions': regions_px,
         'subfigure_regions_svg': regions_svg,
         'contains_original_fallback': has_original_fallback,
     }
-
+    created = []
     try:
-        # 1. Raster output (explicit PNG and/or internal preview PNG)
+        # 2. Every raster is the rasterization of that same tree (+ raster-only tiles in their regions)
         if out_png_p is not None or prv_png_p is not None:
-            canvas = Image.new('RGB', (total_w, total_h), 'white')
+            canvas = rasterize_svg_bytes(svg_bytes, px_per_unit=ppu, font_path=font_path)
             for t in loaded:
-                if t['image'] is None:
-                    raise ValueError(f'子图 {t["subfigure_id"]} 缺少光栅预览图像用于合成')
-                tx, ty, _, _ = regions_px[t['subfigure_id']]
-                canvas.paste(t['image'], (tx, ty))
-            for t, cx_box, cy_box, cw_box, _, _ in caption_placements:
-                strip, fb = _render_caption_strip(str(t['label']), cw_box, caption_h_px, font_path)
-                font_fallback |= fb
-                canvas.paste(strip, (cx_box, cy_box))
-            if group_caption:
-                gstrip, gfb = _render_caption_strip(group_caption, total_w, group_cap_h, font_path)
-                font_fallback |= gfb
-                canvas.paste(gstrip, (0, total_h - group_cap_h - max(4, padding_px // 3)))
+                if t['sub_root'] is not None:
+                    continue
+                x, y, w, h = regions_px[t['subfigure_id']]
+                canvas.paste(t['image'].resize((max(1, w), max(1, h)), Image.Resampling.LANCZOS), (x, y))
+            result['size'] = list(canvas.size)
+            dpi = round(ppu * 100, 2)
             for dst in (out_png_p, prv_png_p):
                 if dst is None:
                     continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 with dst.open('xb') as stream:
                     created.append(dst)
-                    canvas.save(stream, format='PNG', dpi=(300, 300))
+                    canvas.save(stream, format='PNG', dpi=(dpi, dpi))
             if out_png_p is not None:
                 result['png_sha256'] = sha256(out_png_p)
-
-        # 2. Pure vector SVG composition (when requested and all tiles have valid structured SVGs)
+        # 3. Vector output only when every tile is vector (an original crop is never wrapped in SVG)
         if out_svg_p is not None and all(t['sub_root'] is not None for t in loaded) and not has_original_fallback:
-            root = ET.Element('{' + SVG + '}svg', {'width': str(svg_w), 'height': str(svg_h),
-                                                    'viewBox': f'0 0 {svg_w} {svg_h}'})
-            ET.SubElement(root, '{' + SVG + '}rect', {'width': '100%', 'height': '100%', 'fill': 'white'})
-            for t in loaded:
-                sid = t['subfigure_id']
-                tx, ty, tw, th = regions_px[sid]
-                sub_scale = tw / t['sw'] if t['sw'] > 0 else scale
-                dx, dy = round(tx / scale, 2), round(ty / scale, 2)
-                grp_attrs = {'id': f'sub__{sid}', 'data-subfigure-id': sid, 'transform': f'translate({dx:g},{dy:g})'}
-                if abs(sub_scale - scale) > 1e-3:
-                    ratio = round(sub_scale / scale, 4)
-                    grp_attrs['transform'] = f'translate({dx:g},{dy:g}) scale({ratio:g})'
-                grp = ET.SubElement(root, '{' + SVG + '}g', grp_attrs)
-                for child in t['sub_root']:
-                    if child.tag == '{' + SVG + '}rect' and child.attrib.get('width') == '100%' and child.attrib.get('height') == '100%':
-                        continue
-                    grp.append(_prefix_svg_ids(child, sid))
-            for idx_cap, (t, cx_box, cy_box, cw_box, tx, ty) in enumerate(caption_placements):
-                lbl = str(t['label'])
-                cx = round((tx + t['w'] / 2) / scale, 2)
-                cy = round(((ty - 10) if caption_pos == 'top' else (ty + t['h'] + 28)) / scale, 2)
-                cap_el = {'id': f'caption_{idx_cap}', 'kind': 'label', 'at': [cx, cy], 'size': 12,
-                          'anchor': 'middle', 'text': lbl}
-                laid = layout_label(cap_el, font_path, 4)
-                font_fallback |= laid['fallback']
-                _append_svg_label(root, cap_el, laid, 4, outline_text=outline_text, elem_id=f'caption__{t["subfigure_id"]}')
-            if group_caption:
-                gcap_el = {'id': 'group_caption', 'kind': 'label',
-                           'at': [round(svg_w / 2, 2), round(svg_h - max(4.0, padding_px / scale * 0.4), 2)],
-                           'size': 13, 'anchor': 'middle', 'text': group_caption, 'style': 'upright'}
-                glaid = layout_label(gcap_el, font_path, 4)
-                font_fallback |= glaid['fallback']
-                _append_svg_label(root, gcap_el, glaid, 4, outline_text=outline_text, elem_id='group_caption')
             out_svg_p.parent.mkdir(parents=True, exist_ok=True)
-            svg_bytes = ET.tostring(root, encoding='utf-8', xml_declaration=True)
-            safe_svg_bytes(svg_bytes)
             with out_svg_p.open('xb') as stream:
                 created.append(out_svg_p)
                 stream.write(svg_bytes)
             result['svg_sha256'] = sha256(out_svg_p)
+        if int_svg_p is not None:
+            int_svg_p.parent.mkdir(parents=True, exist_ok=True)
+            with int_svg_p.open('xb') as stream:
+                created.append(int_svg_p)
+                stream.write(svg_bytes)
     except Exception:
         for path in created:
             path.unlink(missing_ok=True)

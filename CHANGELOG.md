@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.4.1
+
+对照 1.4.0 开发说明书复核后的规范符合性修正（详见 `docs/REQUIREMENTS.md` “1.4.1 规范符合性修正”与 `docs/ACCEPTANCE-1.4.1.md`）：
+
+- **Word 真矢量改为标准 `svgBlip` 结构**（`export_docx.py`、`docx_audit.py`）：主 `<a:blip>` 指向包内内存生成的 PNG 回退，SVG 经 `a:extLst/a:ext{96DAC541-…}/asvg:svgBlip` 挂载；审计拒绝裸 SVG 主 blip，宽高比容差收紧到 0.5%，`--against` 学生版同步审计 SVG 标注泄漏。
+- **图组 PNG 与 SVG 同源**（新增 `svg_raster.py`；`figure_drawing.compose_group_tiles`、`figure_workflow.py`、`pipeline.py export-format`）：所有光栅由同一矢量合成树栅格化；组合 PNG ≥ 1772 px、单幅 PNG ≥ 945 px；补导前核对已验收哈希，防止几何漂移。
+- **印刷净空与阈值**（`check_print_readability`、`check_label_element_collisions`）：主标注 1.8 mm / 小字 1.3 mm / 线宽 0.12 mm；标注与线条净空 ≥ 0.25 × 字号，组件文字对指针不再豁免；工作流按子图实际分摊宽度检查。
+- **器材与拓扑**（`figure_components.py` 模板 `1.4.1`）：同轴铁架台与器材防穿插校验、气泡须在液面下、多孔烧杯盖、竖置串联干电池、表盘单位与量程排布、灯座底座/电表视窗禁区、共端 12° 出线夹角、误触端子 2.5、导线加密采样。
+- **样例与测试**：重建 S01–S05 样卷（修正铁架台穿模、表针压字、S05 甲图测试点与节点、S01 电池串联画法）；新增 `tests/test_redraw_v1_4_1.py`，并让 S01–S05 夹具清单真正参与回归；`replay_1_3.py --source-pdf` 恢复必填。
+
 ## 1.4.0
 
 - **纯矢量 SVG 默认链路与 `fonttools` 字形轮廓化（`figure_drawing.py`、`figure_workflow.py`、`pipeline.py`）**：

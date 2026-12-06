@@ -326,21 +326,39 @@ def _pictures(node, part, parts, context, problems, pictures, raw_images):
         location = _picture_location(picture)
         if not items:
             problems.append(f'{location}: missing image relationship')
+        svg_blips = drawing.xpath('.//asvg:svgBlip', namespaces=NS)
+        for svg_blip in svg_blips:
+            parent_blip = svg_blip.getparent().getparent().getparent() if svg_blip.getparent() is not None else None
+            if (parent_blip is None or parent_blip.tag != f'{{{A}}}blip'
+                    or svg_blip.getparent().get('uri') != '{96DAC541-7B7A-43D3-8B79-37D633B846F1}'
+                    or not (parent_blip.get(f'{{{R}}}embed'))):
+                problems.append(f'{location}: asvg:svgBlip must sit in a:blip/a:extLst/a:ext '
+                                'uri={96DAC541-7B7A-43D3-8B79-37D633B846F1} with a main r:embed fallback')
         for item in items:
             try:
                 signature, raw = _embedded_image(item, rels, parts, part)
                 if 'svg_viewbox' in signature:
+                    if item.tag == f'{{{A}}}blip':
+                        problems.append(f'{location}: SVG must be embedded via asvg:svgBlip with a raster fallback '
+                                        'in the main a:blip ([MS-ODRAWXML] 2.2.3.26)')
                     extents = picture['layout'].get('shape_extents', [])
                     if extents:
                         cx = int(extents[0].get('cx', 0))
                         cy = int(extents[0].get('cy', 0))
                         vw, vh = signature['svg_viewbox']
-                        if cx <= 0 or cy <= 0 or abs((cx / cy) - (vw / vh)) / max(vw / vh, 1e-6) > 0.02:
+                        if cx <= 0 or cy <= 0 or abs((cx / cy) - (vw / vh)) / max(vw / vh, 1e-6) > 0.005:
                             problems.append(f'{location}: SVG viewBox aspect ratio mismatch')
                 picture['assets'].append(signature)
                 raw_images.append(raw)
             except ValueError as exc:
                 problems.append(f'{location}: {exc}')
+        svg_assets = [a for a in picture['assets'] if 'svg_viewbox' in a]
+        raster_assets = [a for a in picture['assets'] if 'pixels' in a]
+        if svg_assets and raster_assets:
+            vw, vh = svg_assets[0]['svg_viewbox']
+            pw, ph = raster_assets[0]['pixels']
+            if abs(pw - ph * vw / vh) > 1.5:
+                problems.append(f'{location}: SVG fallback raster aspect ratio differs from viewBox')
 
 
 def _package_metadata(package, parts):
@@ -398,6 +416,24 @@ def body_signature(path):
     return signature['blocks'], images
 
 
+def svg_label_leaks(projected, forbidden):
+    """Student-mode check of outlined SVG labels (no XML text runs) via reviewed verified_labels."""
+    from questions import glyphs
+    problems = []
+    for block in projected.get('blocks', []):
+        labels = (block.get('redraw') or {}).get('verified_labels') or []
+        if not labels:
+            continue
+        joined = glyphs('\n'.join(str(v) for v in labels))
+        for value in forbidden:
+            if glyphs(value) and glyphs(value) in joined:
+                problems.append(f'插图矢量标注包含应移除答案内容：{value[:24]}')
+        for lbl in labels:
+            if ANSWER_LABEL.match(str(lbl)):
+                problems.append(f'插图矢量标注含疑似答案标签：{str(lbl)[:24]}')
+    return problems
+
+
 def _picture_location(item):
     if item.get('block'):
         return f"第 {item['image']} 图（第 {item['block']} 块，题号 {item.get('question') or '—'}）"
@@ -444,7 +480,7 @@ def consistency(path, document, *, source=None, chemistry_format='native'):
     from questions import project
 
     mode = 'student' if document.get('output_mode') == 'student' else 'original'
-    projected, _ = project(document, mode)
+    projected, removed = project(document, mode)
     images = [block for block in projected.get('blocks', []) if block.get('type') == 'image']
     actual = document_signature(path)
     with tempfile.TemporaryDirectory() as temp_name:
@@ -484,6 +520,9 @@ def consistency(path, document, *, source=None, chemistry_format='native'):
                     result['problems'].append(f'{_picture_location(item)} 缺少 SVG 矢量资产')
                 elif redraw['svg_sha256'] not in svg_hashes:
                     result['problems'].append(f'{_picture_location(item)} 内嵌 SVG 与已审核 svg_sha256 不一致')
+    if mode == 'student':
+        from questions import student_leak_strings
+        result['problems'].extend(svg_label_leaks(projected, student_leak_strings(projected, removed)))
     # Report the source association alongside the verified Word picture slot.
     result['picture_associations'] = [
         {'image': item['image'], 'block': item['block'], 'question': item['question'],

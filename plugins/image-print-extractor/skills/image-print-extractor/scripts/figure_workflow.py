@@ -8,6 +8,7 @@ import shutil
 from copy import deepcopy
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -16,7 +17,8 @@ from confirmation import reply_mode
 from export_page import image_source
 import figure_drawing as drawing_engine
 from figure_drawing import (
-    CHECKS, IMAGE_FORMATS, check_black_white, check_print_readability, compose_group_tiles,
+    CHECKS, GROUP_PRINT_WIDTH_MM, IMAGE_FORMATS, SINGLE_PRINT_WIDTH_MM, check_black_white,
+    check_print_readability, compose_group_tiles,
     normalize_image_format, number, render, render_placeholder_svg_tile,
     render_placeholder_tile, safe_svg, verify_unchanged_regions, verify_unchanged_svg_regions,
 )
@@ -265,6 +267,9 @@ def _verified_labels_from_scene(expanded_scene):
     for element in expanded_scene.get('elements', []):
         if isinstance(element, dict) and element.get('kind') == 'label':
             text = element.get('text')
+            if not isinstance(text, str) and isinstance(element.get('runs'), list):
+                # Outlined labels keep their semantics here (incl. sub/superscripts) for leak audits.
+                text = ''.join(str(r.get('text', '')) for r in element['runs'] if isinstance(r, dict))
             if isinstance(text, str) and text and text not in seen:
                 seen.add(text)
                 ordered.append(text)
@@ -390,8 +395,17 @@ def _reuse_candidate(old, current_key, source, old_base, base, output_dir, stem,
             copied['review_preview_path'] = prv_target.relative_to(base).as_posix()
             if sha256(prv_target) != old['review_preview_sha256']:
                 raise ValueError('review preview changed while copying accepted evidence')
+        if old.get('internal_svg_path'):
+            prv_base = preview_dir or output_dir.parent / f'.{stem}-review-previews'
+            prv_base.mkdir(parents=True, exist_ok=True)
+            int_target = prv_base / f'{stem}.internal.svg'
+            with int_target.open('xb') as stream, local_path(old_base, old['internal_svg_path']).open('rb') as original:
+                shutil.copyfileobj(original, stream)
+            copied['internal_svg_path'] = int_target.relative_to(base).as_posix()
+            if sha256(int_target) != old['internal_svg_sha256']:
+                raise ValueError('internal group-source SVG changed while copying accepted evidence')
     except (OSError, ValueError, KeyError, TypeError):
-        for field in ('png_path', 'svg_path', 'review_preview_path'):
+        for field in ('png_path', 'svg_path', 'review_preview_path', 'internal_svg_path'):
             if copied.get(field) and copied.get(field) != old.get(field):
                 local_path(base, copied[field]).unlink(missing_ok=True)
         return None
@@ -428,7 +442,7 @@ def _accepted_attempt(record, key='attempts'):
 
 
 def _generate_or_reuse(item, record, figure, base, output_dir, font_path, renderer, reuse=None, *,
-                       image_format='svg', preview_dir=None, enforce_key_facts=False):
+                       image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
     sid = item.get('subfigure_id')
     source = item.get('source_path') or figure['source_path']
     if record.get('state') in {'pending', None}:
@@ -446,7 +460,8 @@ def _generate_or_reuse(item, record, figure, base, output_dir, font_path, render
                 return
     count = len(record['attempts'])
     _generate_one_item(item, record, figure['figure_id'], sid, base, output_dir, font_path, figure['source_path'],
-                       image_format=image_format, preview_dir=preview_dir, enforce_key_facts=enforce_key_facts)
+                       image_format=image_format, preview_dir=preview_dir, enforce_key_facts=enforce_key_facts,
+                       print_width_mm=_print_width_mm(figure, sid, print_target))
     if len(record['attempts']) > count:
         record['attempts'][-1]['reuse_key'] = _definition_key(item, figure, base, record['source_sha256'], renderer)
 
@@ -465,8 +480,50 @@ def figure_activity(ledger):
     return {'reused_figures': reused, 'redrawn_figures': redrawn}
 
 
+WORD_TEXT_WIDTH_MM = 166.0  # export_docx: A4 with 2.2 cm side margins
+
+
+def _scene_width(definition):
+    scene = (definition.get('drawing') or {}).get('scene') or {}
+    try:
+        return float(scene.get('width'))
+    except (TypeError, ValueError):
+        return None
+
+
+def _print_width_mm(figure, subfigure_id=None, print_target='standalone'):
+    """Equivalent print width for readability (requirements 4.1).
+
+    Word deliveries use the width the picture is actually shown at (100 units = 1 inch, capped by the
+    text column); standalone images use 80 mm for a single figure and a share of 150 mm for a group.
+    """
+    explicit = (figure.get('drawing') or {}).get('target_width_mm') or figure.get('target_width_mm')
+    layout = figure.get('layout') or {}
+    subs = figure.get('subfigures') or []
+    n = len(subs)
+    mode = layout.get('mode', 'horizontal')
+    cols = n if mode == 'horizontal' else 1 if mode == 'vertical' else int(layout.get('cols') or math.ceil(math.sqrt(n or 1)))
+    if subfigure_id is None or not subs:
+        if explicit:
+            return float(explicit)
+        natural = _scene_width(figure)
+        if print_target == 'word' and natural:
+            return min(WORD_TEXT_WIDTH_MM, natural / 100 * 25.4)
+        return SINGLE_PRINT_WIDTH_MM
+    widths = [_scene_width(s) for s in subs]
+    own = next((w for s, w in zip(subs, widths) if s.get('subfigure_id') == subfigure_id), None)
+    if print_target == 'word' and own and all(widths):
+        gap, pad = int(layout.get('gap', 36)) / 3, int(layout.get('padding', 24)) / 3
+        rows = [widths[i:i + max(1, cols)] for i in range(0, n, max(1, cols))]
+        total = max(sum(r) + gap * (len(r) - 1) for r in rows) + 2 * pad
+        display = min(float(explicit) if explicit else WORD_TEXT_WIDTH_MM, total / 100 * 25.4)
+        return own / total * display
+    return float(explicit or GROUP_PRINT_WIDTH_MM) / max(1, cols)
+
+
 def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, parent_source_path, *,
-                       image_format='svg', preview_dir=None, enforce_key_facts=False):
+                       image_format='svg', preview_dir=None, enforce_key_facts=False,
+                       print_width_mm=SINGLE_PRINT_WIDTH_MM):
     """Generate one attempt for a single figure or a single subfigure partition."""
     image_format = normalize_image_format(image_format)
     source_rel = item.get('source_path') or parent_source_path
@@ -503,9 +560,15 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
     png = (output_dir / f'{stem}.png') if image_format in {'png', 'both'} else None
     svg = (output_dir / f'{stem}.svg') if image_format in {'svg', 'both'} else None
     prv = None
+    internal_svg = None
     if image_format == 'svg':
         prv_root = _resolve_preview_dir(base, output_dir, record.get('task_id', fid), preview_dir)
         prv = prv_root / f'{stem}.preview.png'
+    elif image_format == 'png' and subid and 'scene' in drawing:
+        # PNG-only groups are rasterized from one vector composite (Q01); this SVG is private work
+        # evidence next to the review previews and is never copied to a deliverable directory.
+        prv_root = _resolve_preview_dir(base, output_dir, record.get('task_id', fid), preview_dir)
+        internal_svg = prv_root / f'{stem}.internal.svg'
     verified_labels = []
     if 'scene' in drawing:
         try:
@@ -514,16 +577,19 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
             _validate_key_facts(item, drawing['scene'], expanded, enforce=enforce_key_facts)
             verified_labels = _verified_labels_from_scene(expanded)
             if enforce_key_facts or drawing['scene'].get('enforce_readability'):
-                rd = check_print_readability(drawing['scene'], font_path=font_path)
+                rd = check_print_readability(drawing['scene'], font_path=font_path,
+                                             target_width_mm=item.get('target_width_mm') or print_width_mm)
                 if not rd['ok']:
                     raise ValueError('; '.join(rd['issues']))
-            hashes = render(drawing['scene'], svg, png, preview_png_path=prv,
+            hashes = render(drawing['scene'], svg or internal_svg, png, preview_png_path=prv,
                             understanding=item['understanding'], font_path=font_path, outline_text=True)
+            if internal_svg is not None:
+                hashes['internal_svg_sha256'] = hashes.pop('svg_sha256')
             check_target = png or prv
             if check_target is not None:
                 check_black_white(check_target)
         except (ValueError, KeyError, TypeError) as exc:
-            for cleanup in (png, svg, prv):
+            for cleanup in (png, svg, prv, internal_svg):
                 if cleanup is not None:
                     cleanup.unlink(missing_ok=True)
             record['attempts'].append({'attempt': attempt, 'source_sha256': source_hash,
@@ -555,9 +621,32 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
     if prv is not None:
         entry['review_preview_path'] = prv.relative_to(base).as_posix()
         entry['review_preview_sha256'] = sha256(prv)
+    if internal_svg is not None and internal_svg.is_file():
+        entry['internal_svg_path'] = internal_svg.relative_to(base).as_posix()
     record['attempts'].append(entry)
     record.update(state='awaiting_validation', generated=True, failed=False)
     record.pop('reason', None)
+
+
+def _verify_untouched_subfigures(base, prev, new):
+    """Local repair: untouched subfigures must be byte-identical vector subtrees (scale-free), and when both
+    composites share one pixel scale also pixel-identical. Paths in `new` are already resolved."""
+    ids = prev['untouched_ids']
+    old_svg = prev.get('svg_path') or prev.get('internal_svg_path')
+    new_svg = new.get('svg_path') or new.get('internal_svg_path')
+    checked = False
+    if old_svg and new_svg:
+        verify_unchanged_svg_regions(local_path(base, old_svg), prev.get('subfigure_regions_svg'),
+                                     new_svg, new.get('subfigure_regions_svg'), ids)
+        checked = True
+    old_ras = prev.get('png_path') or prev.get('review_preview_path')
+    new_ras = new.get('png_path') or new.get('review_preview_path')
+    same_scale = True
+    if prev.get('size') and prev.get('viewbox_size') and new.get('size') and new.get('viewbox_size'):
+        same_scale = abs(prev['size'][0] / prev['viewbox_size'][0] - new['size'][0] / new['viewbox_size'][0]) < 1e-6
+    if old_ras and new_ras and prev.get('subfigure_regions') and (same_scale or not checked):
+        verify_unchanged_regions(local_path(base, old_ras), prev['subfigure_regions'],
+                                 new_ras, new['subfigure_regions'], ids)
 
 
 def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow_hw, font_path, *,
@@ -627,6 +716,8 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
             if entry.get('svg_path'):
                 tile['svg_path'] = local_path(base, entry['svg_path'])
                 sub_svgs[sid] = {'svg_path': entry['svg_path'], 'svg_sha256': entry['svg_sha256']}
+            elif entry.get('internal_svg_path'):
+                tile['svg_path'] = local_path(base, entry['internal_svg_path'])
             tiles.append(tile)
         else:
             reason = 'photo' if sr['state'] == 'skipped_photo' else 'failed'
@@ -652,13 +743,13 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
                 tiles.append({'subfigure_id': sid, 'svg_path': ph_svg, 'preview_png_path': ph_prv,
                               'label': sdef.get('label'), 'is_original_fallback': False})
             else:
-                ph_png = output_dir / f'figure-{fid}-{sid}-placeholder-c{comp_attempt}.png'
-                render_placeholder_tile(ph_text, ph_png, font_path=font_path)
-                tile = {'subfigure_id': sid, 'png_path': ph_png, 'label': sdef.get('label'), 'is_original_fallback': False}
                 if image_format == 'both':
                     ph_svg = output_dir / f'figure-{fid}-{sid}-placeholder-c{comp_attempt}.svg'
-                    render_placeholder_svg_tile(ph_text, ph_svg, font_path=font_path)
-                    tile['svg_path'] = ph_svg
+                else:
+                    ph_svg = (_resolve_preview_dir(base, output_dir, record.get('task_id', fid), preview_dir)
+                              / f'figure-{fid}-{sid}-placeholder-c{comp_attempt}.internal.svg')
+                render_placeholder_svg_tile(ph_text, ph_svg, font_path=font_path)
+                tile = {'subfigure_id': sid, 'svg_path': ph_svg, 'label': sdef.get('label'), 'is_original_fallback': False}
                 tiles.append(tile)
             partial_fallbacks.append({'subfigure_id': sid, 'mode': 'placeholder', 'reason': reason,
                                       'handwriting_blocked_original': bool(fallback == 'original' and _handwriting_blocks_original(sdef, disallow_hw))})
@@ -712,42 +803,37 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
                                 output_dir, f'figure-{fid}-group-reused', preview_dir=prv_root)
     if accepted:
         if prior_composite.get('untouched_ids'):
-            old_ras = prior_composite.get('png_path') or prior_composite.get('review_preview_path')
-            new_ras = accepted.get('png_path') or accepted.get('review_preview_path')
-            if old_ras and new_ras and prior_composite.get('subfigure_regions'):
-                verify_unchanged_regions(local_path(base, old_ras), prior_composite['subfigure_regions'],
-                                         local_path(base, new_ras), accepted['subfigure_regions'],
-                                         prior_composite['untouched_ids'])
-            if prior_composite.get('svg_path') and accepted.get('svg_path'):
-                verify_unchanged_svg_regions(
-                    local_path(base, prior_composite['svg_path']), prior_composite.get('subfigure_regions_svg'),
-                    local_path(base, accepted['svg_path']), accepted.get('subfigure_regions_svg'),
-                    prior_composite['untouched_ids'],
-                )
+            _verify_untouched_subfigures(base, prior_composite, {
+                **accepted,
+                'png_path': local_path(base, accepted['png_path']) if accepted.get('png_path') else None,
+                'review_preview_path': (local_path(base, accepted['review_preview_path'])
+                                        if accepted.get('review_preview_path') else None),
+                'svg_path': local_path(base, accepted['svg_path']) if accepted.get('svg_path') else None,
+                'internal_svg_path': (local_path(base, accepted['internal_svg_path'])
+                                      if accepted.get('internal_svg_path') else None)})
             accepted['unchanged_regions_verified'] = list(prior_composite['untouched_ids'])
         if sub_svgs:
             accepted['subfigure_svgs'] = sub_svgs
         record['composite_attempts'] = [accepted]
         record.update(state='validated', validated=True, generated=True, failed=False)
         return
+    comp_internal = None
+    if comp_svg is None:
+        # The vector composite every group PNG is rasterized from is kept as private work evidence.
+        int_root = _resolve_preview_dir(base, output_dir, record.get('task_id', fid), preview_dir)
+        comp_internal = int_root / f'figure-{fid}-group-c{comp_attempt}.internal.svg'
     comp = compose_group_tiles(tiles, comp_png, output_svg=comp_svg, preview_png=comp_prv,
-                               layout=figure.get('layout'), font_path=font_path, outline_text=True)
+                               layout=figure.get('layout'), font_path=font_path, outline_text=True,
+                               internal_svg=comp_internal)
 
     # If this is a local repair, verify identity of untouched subfigures!
     prev_comp = record.get('previous_composite')
     if prev_comp and prev_comp.get('untouched_ids'):
-        old_ras = prev_comp.get('png_path') or prev_comp.get('review_preview_path')
-        new_ras = comp_png or comp_prv
-        if old_ras and new_ras and prev_comp.get('subfigure_regions'):
-            verify_unchanged_regions(
-                local_path(base, old_ras), prev_comp['subfigure_regions'],
-                new_ras, comp['subfigure_regions'], prev_comp['untouched_ids'],
-            )
-        if prev_comp.get('svg_path') and comp_svg is not None:
-            verify_unchanged_svg_regions(
-                local_path(base, prev_comp['svg_path']), prev_comp.get('subfigure_regions_svg'),
-                comp_svg, comp.get('subfigure_regions_svg'), prev_comp['untouched_ids'],
-            )
+        _verify_untouched_subfigures(base, prev_comp, {
+            'png_path': comp_png, 'review_preview_path': comp_prv, 'svg_path': comp_svg,
+            'internal_svg_path': comp_internal if comp_internal is not None and comp_internal.is_file() else None,
+            'size': comp['size'], 'viewbox_size': comp.get('viewbox_size'),
+            'subfigure_regions': comp['subfigure_regions'], 'subfigure_regions_svg': comp.get('subfigure_regions_svg')})
         comp['unchanged_regions_verified'] = list(prev_comp['untouched_ids'])
 
     methods = {sr['attempts'][-1]['drawing_method'] for sr in sub_recs if sr['state'] == 'validated'}
@@ -772,6 +858,9 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
     if comp_prv is not None:
         comp_entry['review_preview_path'] = comp_prv.relative_to(base).as_posix()
         comp_entry['review_preview_sha256'] = sha256(comp_prv)
+    if comp_internal is not None and comp_internal.is_file():
+        comp_entry['internal_svg_path'] = comp_internal.relative_to(base).as_posix()
+        comp_entry['internal_svg_sha256'] = sha256(comp_internal)
     if 'png_sha256' in comp:
         comp_entry['png_sha256'] = comp['png_sha256']
     if comp.get('font_fallback') or any(
@@ -790,7 +879,7 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
 
 def generate(document, base, output_dir, *, mode=None, response=None, previous=None, font_path=None,
              image_fallback=None, disallow_handwriting_fallback=False, reuse_from=None,
-             image_format='svg', preview_dir=None, enforce_key_facts=False):
+             image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
     choice = plan(document,mode=mode,response=response)
     if choice['status']=='awaiting_confirmation':
         raise ValueError(PROMPT)
@@ -806,6 +895,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
               'image_fallback':fallback,
               'disallow_handwriting_fallback':bool(disallow_handwriting_fallback),
               'enforce_key_facts':bool(enforce_key_facts),
+              'print_target': print_target if print_target in {'standalone', 'word'} else 'standalone',
               'output_dir':output_dir.relative_to(base).as_posix(),
               'text_hash':fingerprint(text_document(document)),'document':deepcopy(document),'records':[]}
     if prv_dir is not None:
@@ -921,7 +1011,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                         _generate_or_reuse(sub, sr, figure, base, output_dir, font_path, renderer,
                                            (candidate, reuse_base),
                                            image_format=image_format, preview_dir=prv_dir,
-                                           enforce_key_facts=enforce_key_facts)
+                                           enforce_key_facts=enforce_key_facts, print_target=print_target)
                     except (ValueError, KeyError, TypeError, OSError) as exc:
                         sr.update(state='failed', failed=True, reason=str(exc))
                     sub_records.append(sr)
@@ -946,7 +1036,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                 _generate_or_reuse(figure, record, figure, base, output_dir, font_path, renderer,
                                    (candidate, reuse_base),
                                    image_format=image_format, preview_dir=prv_dir,
-                                   enforce_key_facts=enforce_key_facts)
+                                   enforce_key_facts=enforce_key_facts, print_target=print_target)
         except (ValueError,KeyError,TypeError,OSError) as exc:
             record.update(state='failed',failed=True,reason=str(exc))
     ledger.update(figure_activity(ledger))
@@ -1065,6 +1155,7 @@ def _verify_evidence(entry, base, source=None):
         ('png_sha256', entry.get('png_path')),
         ('svg_sha256', entry.get('svg_path')),
         ('review_preview_sha256', entry.get('review_preview_path')),
+        ('internal_svg_sha256', entry.get('internal_svg_path')),
     ]
     if source is not None:
         files.insert(0, ('source_sha256', source))
@@ -1372,6 +1463,7 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
     check_filled(deepcopy(previous_ledger), [], base)
     image_format = normalize_image_format(previous_ledger.get('image_format', 'svg'))
     enforce_key_facts = bool(previous_ledger.get('enforce_key_facts', False))
+    print_target = previous_ledger.get('print_target', 'standalone')
     renderer = render_fingerprint(font_path, previous_ledger.get('disallow_handwriting_fallback', False),
                                   image_format=image_format)
     doc = deepcopy(previous_ledger['document'])
@@ -1421,6 +1513,7 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
         'image_fallback': previous_ledger.get('image_fallback', 'placeholder'),
         'disallow_handwriting_fallback': previous_ledger.get('disallow_handwriting_fallback', False),
         'enforce_key_facts': enforce_key_facts,
+        'print_target': print_target,
         'output_dir': output_dir.relative_to(base).as_posix(),
         'text_hash': previous_ledger['text_hash'],
         'document': doc,
@@ -1461,6 +1554,9 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                     'png_path': prev_comp_entry.get('png_path'),
                     'review_preview_path': prev_comp_entry.get('review_preview_path'),
                     'svg_path': prev_comp_entry.get('svg_path'),
+                    'internal_svg_path': prev_comp_entry.get('internal_svg_path'),
+                    'size': prev_comp_entry.get('size'),
+                    'viewbox_size': prev_comp_entry.get('viewbox_size'),
                     'subfigure_regions': prev_comp_entry.get('subfigure_regions'),
                     'subfigure_regions_svg': prev_comp_entry.get('subfigure_regions_svg'),
                     'untouched_ids': untouched,
@@ -1494,7 +1590,7 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                 try:
                     _generate_or_reuse(sdef, sr, figure, base, output_dir, font_path, renderer,
                                        image_format=image_format, preview_dir=prv_dir,
-                                       enforce_key_facts=enforce_key_facts)
+                                       enforce_key_facts=enforce_key_facts, print_target=print_target)
                 except (ValueError, KeyError, TypeError, OSError) as exc:
                     sr.update(state='failed', failed=True, reason=str(exc))
             if any(sr['state'] == 'awaiting_validation' for sr in record['subfigures']):
@@ -1524,7 +1620,7 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
             try:
                 _generate_or_reuse(figure, record, figure, base, output_dir, font_path, renderer,
                                    image_format=image_format, preview_dir=prv_dir,
-                                   enforce_key_facts=enforce_key_facts)
+                                   enforce_key_facts=enforce_key_facts, print_target=print_target)
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 record.update(state='failed', failed=True, reason=str(exc))
     new_ledger.update(figure_activity(new_ledger))

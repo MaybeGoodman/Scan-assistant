@@ -74,6 +74,12 @@ def _svg_dimensions_and_safe(svg_path):
     return float(root.attrib['width']), float(root.attrib['height']), raw
 
 
+SVG_BLIP_EXT_URI = '{96DAC541-7B7A-43D3-8B79-37D633B846F1}'
+SVG_BLIP_NS = 'http://schemas.microsoft.com/office/drawing/2016/SVG/main'
+FALLBACK_DPI = 220
+FALLBACK_MAX_PX = 2400
+
+
 def _next_media_svg_uri(document):
     existing = {str(p.partname) for p in document.part.package.iter_parts()}
     index = 1
@@ -82,16 +88,35 @@ def _next_media_svg_uri(document):
     return PackURI(f'/word/media/image{index}.svg'), f'image{index}.svg'
 
 
+def _svg_fallback_png(raw, display_width_emu):
+    """In-memory OOXML fallback raster for the main <a:blip>; never written to disk."""
+    from io import BytesIO
+    from svg_raster import rasterize_svg_to_png_bytes
+    width_px = max(200, min(FALLBACK_MAX_PX, round(display_width_emu / 914400 * FALLBACK_DPI)))
+    png_bytes, _ = rasterize_svg_to_png_bytes(raw, width_px=width_px, dpi=FALLBACK_DPI)
+    return BytesIO(png_bytes)
+
+
 def _add_svg_picture(document, svg_path, max_width, max_height, *, target_width_mm=None):
+    """Embed per [MS-ODRAWXML] 2.2.3.26: <a:blip r:embed=PNG fallback> + extLst/asvg:svgBlip r:embed=SVG."""
+    from docx.oxml import parse_xml
     svg_w, svg_h, raw = _svg_dimensions_and_safe(svg_path)
     natural_width = Cm(float(target_width_mm) / 10.0) if target_width_mm else Cm(svg_w / 100.0 * 2.54)
     display_width = min(int(max_width), int(max_height * svg_w / svg_h), int(natural_width))
     display_height = max(1, int(round(display_width * svg_h / svg_w)))
     part = document.part
+    fallback_rid, _ = part.get_or_add_image(_svg_fallback_png(raw, display_width))
     uri, filename = _next_media_svg_uri(document)
     svg_part = Part(uri, 'image/svg+xml', raw, part.package)
-    rid = part.relate_to(svg_part, RT.IMAGE)
-    inline = CT_Inline.new_pic_inline(part.next_id, rid, filename, display_width, display_height)
+    svg_rid = part.relate_to(svg_part, RT.IMAGE)
+    inline = CT_Inline.new_pic_inline(part.next_id, fallback_rid, filename, display_width, display_height)
+    blip = inline.xpath('.//a:blip')[0]
+    ext_lst = parse_xml(
+        '<a:extLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<a:ext uri="{SVG_BLIP_EXT_URI}"><asvg:svgBlip xmlns:asvg="{SVG_BLIP_NS}" r:embed="{svg_rid}"/></a:ext>'
+        '</a:extLst>')
+    blip.append(ext_lst)
     paragraph = document.add_paragraph()
     run = paragraph.add_run()
     run._r.add_drawing(inline)
@@ -303,24 +328,15 @@ def export_docx(source, output, *, word_confirmed=False, report_path=None, outpu
             created.append(output)
             document.save(stream)
         if output_mode == 'student':
-            from docx_audit import ANSWER_LABEL, audit
-            from questions import glyphs
+            from docx_audit import audit, svg_label_leaks
             leak_forbidden = student_leak_strings(projected, removed) + list(forbidden)
             # Caller-supplied strings are used as given; only removed answer material is split.
             result = audit(output, leak_forbidden)
             # Outlined SVG labels have no Word XML text runs, so audit verified_labels too.
-            for block in projected.get('blocks', []):
-                labels = (block.get('redraw') or {}).get('verified_labels') or []
-                if labels:
-                    joined_labels = glyphs('\n'.join(labels))
-                    for value in leak_forbidden:
-                        if glyphs(value) and glyphs(value) in joined_labels:
-                            result['ok'] = False
-                            result['problems'].append(f'插图矢量标注包含应移除答案内容：{value[:24]}')
-                    for lbl in labels:
-                        if ANSWER_LABEL.match(lbl):
-                            result['ok'] = False
-                            result['problems'].append(f'插图矢量标注含疑似答案标签：{lbl[:24]}')
+            label_problems = svg_label_leaks(projected, leak_forbidden)
+            if label_problems:
+                result['ok'] = False
+                result['problems'].extend(label_problems)
             if not result['ok']:
                 raise ValueError('学生版泄漏检查未通过：' + '；'.join(result['problems']))
     except Exception:

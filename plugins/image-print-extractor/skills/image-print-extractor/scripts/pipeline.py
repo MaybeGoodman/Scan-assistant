@@ -13,7 +13,7 @@ import sys
 import tempfile
 from time import monotonic
 from _common import BLANK_LATEX, CHEMISTRY_FORMATS, OUTPUT_MODES, PASTE_TARGETS, RUN_ID, local_path, read_json, replace_atomic, sha256, write_new
-from figure_drawing import IMAGE_FORMATS, compose_group_tiles, normalize_image_format, render as render_figure, render_placeholder_svg_tile, render_placeholder_tile
+from figure_drawing import IMAGE_FORMATS, check_black_white, compose_group_tiles, normalize_image_format, render as render_figure, render_placeholder_svg_tile, render_placeholder_tile
 from select_content import CATEGORIES, SCOPES, select_file
 from figure_workflow import (FALLBACKS, ReviewSubmissionError, check_filled, complete, failed_figures,
                              fallback_choice, figure_activity, generate, plan, prepare_repair,
@@ -229,6 +229,23 @@ def export_images_only(source, output, base):
     return manifest
 
 
+def _assert_same_source(fid, accepted, svg_path, png_path):
+    """Supplementary export must reproduce the accepted geometry exactly (requirements R01.3)."""
+    ref_svg = accepted.get('svg_sha256') or accepted.get('internal_svg_sha256')
+    if ref_svg and svg_path is not None and Path(svg_path).is_file() and sha256(svg_path) != ref_svg:
+        raise ValueError(f'{fid}: 已验收场景重新展开的 SVG 与验收记录不一致（渲染器、组件模板或字体已变化），'
+                         '拒绝补导；请重新生成并复核')
+    if accepted.get('png_sha256') and png_path is not None and sha256(png_path) != accepted['png_sha256']:
+        raise ValueError(f'{fid}: 补导 PNG 与已验收 PNG 不一致，拒绝补导；请重新生成并复核')
+    if png_path is not None:
+        check_black_white(png_path)
+
+
+def options_format(state):
+    """Delivery format recorded for the run ('docx' when the figures will be shown inside Word)."""
+    return (state.get('options') or {}).get('format')
+
+
 def export_format_command(state_path, to_format, output_dir):
     """Deterministically export SVG/PNG/both from already-reviewed structured scenes without re-understanding."""
     run, state = load_run(state_path)
@@ -267,14 +284,11 @@ def export_format_command(state_path, to_format, output_dir):
                         sub_drawing = sdef.get('drawing', {})
                         tile = {'subfigure_id': sid, 'label': sdef.get('label'), 'is_original_fallback': False}
                         if 'scene' in sub_drawing:
-                            tsvg = (tmp / f'{fid}-{sid}.svg') if to_format in {'svg', 'both'} else None
-                            tpng = (tmp / f'{fid}-{sid}.png') if to_format in {'png', 'both'} else None
-                            render_figure(sub_drawing['scene'], tsvg, tpng,
+                            # Group PNGs are rasterized from the vector composite, so tiles only need SVG.
+                            tsvg = tmp / f'{fid}-{sid}.svg'
+                            render_figure(sub_drawing['scene'], tsvg,
                                           understanding=sdef.get('understanding'), font_path=font_path, outline_text=True)
-                            if tsvg:
-                                tile['svg_path'] = tsvg
-                            if tpng:
-                                tile['png_path'] = tpng
+                            tile['svg_path'] = tsvg
                         else:
                             if to_format == 'svg':
                                 raise ValueError(f'{fid}:{sid} 仅含生成位图，无法确定性导出为纯 SVG')
@@ -294,21 +308,21 @@ def export_format_command(state_path, to_format, output_dir):
                             ph_label = sdef.get('placeholder_label') or sdef.get('label') or sid
                             ph_text = f'{ph_label}（照片）：未重绘' if reason == 'photo' else f'{ph_label}：无法可靠重绘'
                             tile = {'subfigure_id': sid, 'label': sdef.get('label'), 'is_original_fallback': False}
-                            if to_format in {'svg', 'both'}:
-                                ph_svg = tmp / f'{fid}-{sid}-ph.svg'
-                                render_placeholder_svg_tile(ph_text, ph_svg, font_path=font_path)
-                                tile['svg_path'] = ph_svg
-                            if to_format in {'png', 'both'}:
-                                ph_png = tmp / f'{fid}-{sid}-ph.png'
-                                render_placeholder_tile(ph_text, ph_png, font_path=font_path)
-                                tile['png_path'] = ph_png
+                            ph_svg = tmp / f'{fid}-{sid}-ph.svg'
+                            render_placeholder_svg_tile(ph_text, ph_svg, font_path=font_path)
+                            tile['svg_path'] = ph_svg
                             tiles.append(tile)
                 has_orig = any(t.get('is_original_fallback') for t in tiles)
                 can_svg = all(t.get('svg_path') for t in tiles) and not has_orig
                 if to_format == 'svg' and not can_svg:
                     raise ValueError(f'图组 {fid} 含原图回退或非结构化子图，无法导出纯 SVG')
-                comp = compose_group_tiles(tiles, png_out, output_svg=svg_out if can_svg else None,
-                                           layout=fdef.get('layout'), font_path=font_path, outline_text=True)
+                accepted = (record.get('composite_attempts') or [{}])[-1]
+                check_svg = svg_out if (svg_out and can_svg) else None
+                internal = None if check_svg else tmp / f'{fid}-group.check.svg'
+                comp = compose_group_tiles(tiles, png_out, output_svg=check_svg,
+                                           layout=fdef.get('layout'), font_path=font_path, outline_text=True,
+                                           internal_svg=internal)
+                _assert_same_source(fid, accepted, check_svg or internal, png_out)
                 if 'svg_sha256' in comp:
                     row['svg_sha256'] = comp['svg_sha256']
                 if 'png_sha256' in comp:
@@ -316,8 +330,12 @@ def export_format_command(state_path, to_format, output_dir):
             else:
                 drawing = fdef.get('drawing', {})
                 if 'scene' in drawing:
-                    res = render_figure(drawing['scene'], svg_out, png_out,
+                    check_svg = svg_out or tmp / f'{fid}.check.svg'
+                    res = render_figure(drawing['scene'], check_svg, png_out,
                                         understanding=fdef.get('understanding'), font_path=font_path, outline_text=True)
+                    _assert_same_source(fid, record['attempts'][-1], check_svg, png_out)
+                    if svg_out is None:
+                        res.pop('svg_sha256', None)
                     if 'svg_sha256' in res:
                         row['svg_sha256'] = res['svg_sha256']
                     if 'png_sha256' in res:
@@ -602,7 +620,8 @@ def _run(run, state, candidates):
                       reuse_from=options.get('reuse_from'),
                       image_format=options.get('image_format', 'svg'),
                       preview_dir=run.preview_dir(),
-                      enforce_key_facts=True)
+                      enforce_key_facts=True,
+                      print_target='word' if options_format(state) == 'docx' else 'standalone')
     replace_atomic(run.inwork('attempt1.json'), ledger)
     if any(r['state'] in {'awaiting_validation', 'awaiting_composite_validation'} for r in ledger['records']):
         return awaiting(state, run, ledger, 1)
@@ -822,7 +841,8 @@ def _retry(run, state, source):
                       disallow_handwriting_fallback=state['options'].get('disallow_handwriting_fallback', False),
                       image_format=state['options'].get('image_format', 'svg'),
                       preview_dir=run.preview_dir(state.get('task_version', 1)),
-                      enforce_key_facts=True)
+                      enforce_key_facts=True,
+                      print_target='word' if options_format(state) == 'docx' else 'standalone')
     created = []
     try:
         attempt_file = run.inwork(f'attempt{attempt}.json')
