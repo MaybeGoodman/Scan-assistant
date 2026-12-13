@@ -7,7 +7,7 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'plugins/image-print-extractor/skills/image-print-extractor/scripts'
 sys.path.insert(0, str(SCRIPTS))
-from confirmation import parse  # noqa: E402
+from confirmation import IMAGE_OPTIONS, questions, parse  # noqa: E402
 
 BOTH = ['word', 'image']
 
@@ -16,6 +16,24 @@ class CombinedReplyTests(unittest.TestCase):
     def check(self, response, ask, word, image, ambiguous=()):
         result = parse(response, ask)
         self.assertEqual((result['word'], result['image_mode'], result['ambiguous']), (word, image, list(ambiguous)), response)
+
+    def test_menu_roundtrip(self):
+        self.assertEqual(questions(0), [])
+        self.assertEqual(len(questions(8, word=True, image=False)), 1)
+        word, image = questions(8, word=True)
+        self.assertIn('8', image['title'])
+        self.assertEqual([o['id'] for o in image['options']], list('DACB'))
+        for code, label in IMAGE_OPTIONS.items():
+            self.assertEqual(parse(code + '. ' + label, ['image']), parse(code, ['image']))
+            self.assertEqual(parse(word['options'][0]['label'] + '，' + label, BOTH),
+                             parse('1A 2' + code, BOTH))
+
+    def test_semantic_replies(self):
+        for phrase in ('按题意自行生成图片', '把图重新生成', '图也一并生成', '文字和图片都提取',
+                       '按题意生成', '按题意自由创作', '自行设计插图', '不要按原图，按题意重绘'):
+            self.assertEqual(parse('Word，' + phrase, BOTH), parse('1A 2A', BOTH), phrase)
+        self.assertEqual(parse('Word，省略插图', BOTH), parse('1A 2B', BOTH))
+        self.assertEqual(parse('按原图忠实重绘', ['image'])['redraw_strategy'], 'faithful')
 
     def test_numbered_answers(self):
         self.check('1A 2A', BOTH, True, 'redraw')

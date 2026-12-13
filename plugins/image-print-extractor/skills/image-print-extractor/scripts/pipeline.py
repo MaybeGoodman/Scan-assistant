@@ -13,6 +13,7 @@ import sys
 import tempfile
 from time import monotonic
 from _common import BLANK_LATEX, CHEMISTRY_FORMATS, OUTPUT_MODES, PASTE_TARGETS, RUN_ID, local_path, read_json, replace_atomic, sha256, write_new
+from confirmation import STRATEGIES, strategy_for
 from figure_drawing import IMAGE_FORMATS, check_black_white, compose_group_tiles, normalize_image_format, render as render_figure, render_placeholder_svg_tile, render_placeholder_tile
 from select_content import CATEGORIES, SCOPES, select_file
 from figure_workflow import (FALLBACKS, ReviewSubmissionError, check_filled, complete, failed_figures,
@@ -534,7 +535,7 @@ def finish_figures(run, state, result, ledger, attempt):
 
 
 def run_command(candidates, run_id, *, source, scope='main', preserve=(), include_handwriting=False,
-                image_mode=None, image_fallback=None, disallow_handwriting_fallback=False,
+                image_mode=None, image_fallback=None, redraw_strategy=None, disallow_handwriting_fallback=False,
                 image_format='svg', fmt='html', word_confirmed=False, font=None, output,
                 output_mode='original', chemistry_format='native',
                 paste_target='axmath', blank_latex='underline', reuse_from=None,
@@ -573,6 +574,7 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
                          'include_handwriting': include_handwriting, 'image_mode': image_mode,
                          'image_format': image_format,
                          'image_fallback': image_fallback,
+                         'redraw_strategy': strategy_for(image_mode, redraw_strategy),
                          'disallow_handwriting_fallback': bool(disallow_handwriting_fallback),
                          'format': fmt, 'word_confirmed': word_confirmed is True, 'font': font,
                          'output': str(Path(output).resolve()), 'output_mode': output_mode,
@@ -609,12 +611,15 @@ def _run(run, state, candidates):
     write_new(source, document)
     state['files']['figure_source'] = rel(run.base, source)
     state['step'] = 'figures'
-    decision = plan(document, mode=options['image_mode'])
+    strategy = strategy_for(options['image_mode'], previous=options)
+    decision = plan(document, mode=options['image_mode'], redraw_strategy=strategy,
+                    image_format=options.get('image_format', 'svg'))
     text_output = run.at('text-reviewed.json')
     write_new(text_output, text_document(document))
     state['files']['text_reviewed'] = rel(run.base, text_output)
     state['uncertain_figures'] = decision.get('uncertain_figures', [])
     ledger = generate(document, run.base, run.images(), mode=options['image_mode'], font_path=options['font'],
+                      redraw_strategy=strategy,
                       image_fallback=options.get('image_fallback'),
                       disallow_handwriting_fallback=options.get('disallow_handwriting_fallback', False),
                       reuse_from=options.get('reuse_from'),
@@ -837,6 +842,7 @@ def _retry(run, state, source):
     # generate() enforces: same task, mode and text; unchanged understanding/association; retry limit.
     ledger = generate(document, run.base, run.images(), mode=state['options']['image_mode'],
                       previous=previous, font_path=state['options']['font'],
+                      redraw_strategy=state['options'].get('redraw_strategy'),
                       image_fallback=state['options'].get('image_fallback'),
                       disallow_handwriting_fallback=state['options'].get('disallow_handwriting_fallback', False),
                       image_format=state['options'].get('image_format', 'svg'),
@@ -1083,6 +1089,7 @@ def main():
     p.add_argument('--scope', choices=sorted(SCOPES), default='main')
     p.add_argument('--preserve', action='append', choices=sorted(CATEGORIES), default=[])
     p.add_argument('--include-handwriting', action='store_true')
+    p.add_argument('--redraw-strategy', choices=STRATEGIES)
     p.add_argument('--image-mode', choices=MODES)
     p.add_argument('--image-format', choices=IMAGE_FORMATS, default='svg',
                    help='Deliverable redraw format: svg (default), png, or both')
@@ -1148,7 +1155,7 @@ def main():
             sys.exit(0 if result['status'] == 'ready' else 2)
         if args.command == 'run':
             state = run_command(args.candidates, args.run_id, source=args.source, scope=args.scope, preserve=args.preserve,
-                                include_handwriting=args.include_handwriting, image_mode=args.image_mode,
+                                include_handwriting=args.include_handwriting, image_mode=args.image_mode, redraw_strategy=args.redraw_strategy,
                                 image_format=args.image_format, image_fallback=args.image_fallback,
                                 disallow_handwriting_fallback=args.disallow_handwriting_fallback,
                                 fmt=args.format, word_confirmed=args.word_confirmed, font=args.font,

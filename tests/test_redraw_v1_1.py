@@ -423,6 +423,7 @@ class RedrawV11Tests(unittest.TestCase):
             targets=['g1:yi'], updated_drawings={'g1:yi': {'scene': sc_b_new}},
         )
         self.assertEqual(l2['task_version'], 2)
+        self.assertEqual(l2['redraw_strategy'], 'semantic')
         # Untouched jia was NOT regenerated (exact same SVG path & validated state)
         self.assertEqual(l2['records'][0]['subfigures'][0]['state'], 'validated')
         self.assertEqual(l2['records'][0]['subfigures'][0]['attempts'][-1]['svg_path'], orig_jia_svg)

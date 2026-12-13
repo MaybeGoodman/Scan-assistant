@@ -14,6 +14,47 @@ ET.register_namespace('', SVG)
 KINDS = {'line', 'polyline', 'polygon', 'circle', 'ellipse', 'rect', 'arc', 'curve', 'label'}
 CHECKS = ('subject_count', 'connections', 'labels', 'arrow_directions', 'relative_positions',
           'geometry', 'coordinates', 'black_white', 'completeness', 'no_unrelated_elements', 'scientific_meaning')
+# The host labels the source. These profiles guide drawing and host review,
+# never replace the scene validator or attest that a fact was verified.
+PROFILE_FOCUS = {
+    'circuit': '端子、极性、串并联和原题错误接线',
+    'geometry': '共线、角标、等量、虚实线和比例条件',
+    'coordinates': '轴向、单位、刻度与关键点',
+    'function': '坐标、趋势、定义域与交点',
+    'wave': '周期、相位、轴向与振幅',
+    'trajectory': '起终点、轨迹与运动方向',
+    'motion': '参照物、运动方向、相对位置与状态',
+    'force': '作用点、方向、支点、接触与约束',
+    'optics': '光路、箭头、法线和成像位置',
+    'apparatus': '装置连接、器材状态、量程、刻度与读数',
+    'structure': '部件连接、接触和位置关系',
+    'flowchart': '节点、分支和箭头方向',
+    'biology': '层次、结构、指示线和标注',
+    'illustration': '主体、动作、状态与相对关系',
+    'photo': '可辨事实与遮挡，回退前核对手写内容',
+}
+
+
+def drawing_profile(item, strategy, image_format):
+    kind = item['figure_type']
+    method = 'scene'
+    if item.get('critical_uncertainty') or item.get('redrawable') is False:
+        method = 'fallback'
+    elif item.get('subfigures'):
+        method = 'group'
+    elif kind == 'photo' and not (item.get('simple_schematic') or item.get('allow_generative')):
+        method = 'fallback'
+    elif kind == 'illustration' or (kind == 'photo' and item.get('allow_generative') is True):
+        method = 'scene' if image_format == 'svg' else 'scene_or_generated_png'
+    elif kind in {'apparatus', 'circuit', 'structure', 'force'}:
+        method = 'component_scene'
+    elif kind not in PROFILE_FOCUS:
+        method = 'review'
+    return {'strategy': strategy, 'method': method,
+            'focus': PROFILE_FOCUS.get(kind, '先确认图种和关键事实'),
+            'layout': 'match_source' if strategy == 'faithful' else 'preserve_problem_facts'}
+
+
 MIN_PNG = (200, 150)  # Smallest accepted figure PNG (width, height) in pixels.
 MAX_SVG_BYTES = 5_000_000
 STYLES = {'italic', 'upright'}
