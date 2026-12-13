@@ -86,6 +86,26 @@ class FigureFlowTests(unittest.TestCase):
         self.assertEqual(result['blocks'],self.doc['blocks'])
         self.assertFalse((self.root/'images').exists())
 
+    def test_drawing_routes(self):
+        for kind, fmt, method in [('illustration', 'svg', 'scene'),
+                                  ('illustration', 'png', 'scene_or_generated_png'),
+                                  ('circuit', 'png', 'component_scene'), ('geometry', 'svg', 'scene')]:
+            doc = document(self.root, figure_type=kind)
+            profile = plan(doc, mode='redraw', image_format=fmt)['drawing_plan']['f1']
+            self.assertEqual(profile['method'], method)
+            self.assertEqual(profile['layout'], 'preserve_problem_facts')
+        doc['figure_task']['figures'][0]['critical_uncertainty'] = True
+        self.assertEqual(plan(doc, response='A')['drawing_plan']['f1']['method'], 'fallback')
+
+    def test_legacy_review(self):
+        from figure_workflow import review_template
+        ledger = generate(self.doc, self.root, self.root/'old', response='按原图忠实重绘')
+        self.assertEqual(ledger.pop('redraw_strategy'), 'faithful')
+        profile = review_template(ledger)['reviews'][0]['drawing_profile']
+        self.assertEqual(profile['layout'], 'match_source')
+        result, _ = complete(ledger, reviews(ledger), self.root)
+        self.assertEqual(result['figure_processing']['redraw_strategy'], 'faithful')
+
     def test_strategy_and_fallback(self):
         self.assertEqual(len(plan(self.doc)['questions'][0]['options']), 4)
         ledger = generate(self.doc, self.root, self.root/'images', response='D')

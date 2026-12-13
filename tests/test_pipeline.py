@@ -111,6 +111,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(state['status'], 'awaiting_review')
         ledger = read(self.root / state['files']['ledger'])
         template = read(self.root / state['files']['review_template'])
+        self.assertEqual(state['options']['redraw_strategy'], 'semantic')
+        self.assertEqual(template['reviews'][0]['drawing_profile']['strategy'], 'semantic')
         entry = ledger['records'][0]['attempts'][0]
         row = template['reviews'][0]
         for key in ('source_sha256', 'svg_sha256', 'review_preview_sha256'):

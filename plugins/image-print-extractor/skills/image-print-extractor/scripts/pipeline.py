@@ -611,13 +611,15 @@ def _run(run, state, candidates):
     write_new(source, document)
     state['files']['figure_source'] = rel(run.base, source)
     state['step'] = 'figures'
-    decision = plan(document, mode=options['image_mode'])
+    strategy = strategy_for(options['image_mode'], previous=options)
+    decision = plan(document, mode=options['image_mode'], redraw_strategy=strategy,
+                    image_format=options.get('image_format', 'svg'))
     text_output = run.at('text-reviewed.json')
     write_new(text_output, text_document(document))
     state['files']['text_reviewed'] = rel(run.base, text_output)
     state['uncertain_figures'] = decision.get('uncertain_figures', [])
     ledger = generate(document, run.base, run.images(), mode=options['image_mode'], font_path=options['font'],
-                      redraw_strategy=strategy_for(options['image_mode'], previous=options),
+                      redraw_strategy=strategy,
                       image_fallback=options.get('image_fallback'),
                       disallow_handwriting_fallback=options.get('disallow_handwriting_fallback', False),
                       reuse_from=options.get('reuse_from'),

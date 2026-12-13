@@ -17,7 +17,7 @@ from confirmation import STRATEGIES, parse, questions, reply_mode, strategy_for
 from export_page import image_source
 import figure_drawing as drawing_engine
 from figure_drawing import (
-    CHECKS, GROUP_PRINT_WIDTH_MM, IMAGE_FORMATS, SINGLE_PRINT_WIDTH_MM, check_black_white,
+    drawing_profile, CHECKS, GROUP_PRINT_WIDTH_MM, IMAGE_FORMATS, SINGLE_PRINT_WIDTH_MM, check_black_white,
     check_print_readability, compose_group_tiles,
     normalize_image_format, number, render, render_placeholder_svg_tile,
     render_placeholder_tile, safe_svg, verify_unchanged_regions, verify_unchanged_svg_regions,
@@ -185,7 +185,19 @@ def preservable(figure):
     return figure['figure_type'] not in {'table','formula'}
 
 
-def plan(document, *, mode=None, response=None, redraw_strategy=None):
+def drawing_plan(candidates, strategy, image_format):
+    profiles = {}
+    for item in candidates:
+        if not (eligible(item) or skipped_photo(item)):
+            continue
+        fid = item['figure_id']
+        profiles[fid] = drawing_profile(item, strategy, image_format)
+        for sub in item.get('subfigures', []):
+            profiles[f"{fid}:{sub['subfigure_id']}"] = drawing_profile(sub, strategy, image_format)
+    return profiles
+
+
+def plan(document, *, mode=None, response=None, redraw_strategy=None, image_format='svg'):
     candidates = figures(document)
     if mode not in {None,'ignore','preserve','redraw'}:
         raise ValueError('Unknown image mode')
@@ -205,8 +217,10 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None):
             f"{item['id']}. {item['label']}" for item in menu[0]['options'])
         return {'task_id':document['figure_task']['task_id'],'status':'awaiting_confirmation',
                 'image_mode':None,'prompt':prompt,'questions':menu,'figure_ids':valid}
+    strategy = strategy_for(choice, redraw_strategy or reply.get('redraw_strategy'))
+    profiles = drawing_plan(candidates, strategy, image_format) if strategy else {}
     return {'task_id':document['figure_task']['task_id'],'status':'ready' if valid or choice=='preserve' else 'no_figures',
-            'redraw_strategy':strategy_for(choice, redraw_strategy or reply.get('redraw_strategy')),
+            'redraw_strategy':strategy, 'drawing_plan':profiles,
             'image_fallback':reply.get('image_fallback'),
             'image_mode':choice or 'ignore','prompt':None,'figure_ids':valid,
             'uncertain_figures':[f['figure_id'] for f in candidates if f['relation']=='unknown' or f['figure_type']=='unknown']}
@@ -892,7 +906,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
              image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
     if previous and mode is None and response is None:
         mode = previous['image_mode']
-    choice = plan(document,mode=mode,response=response,redraw_strategy=redraw_strategy)
+    choice = plan(document,mode=mode,response=response,redraw_strategy=redraw_strategy,image_format=image_format)
     if choice['status']=='awaiting_confirmation':
         raise ValueError(choice['prompt'])
     strategy = strategy_for(choice['image_mode'], choice['redraw_strategy'] if response is not None else redraw_strategy, previous)
@@ -1109,6 +1123,8 @@ def _review_rows(ledger):
 
 def review_template(ledger):
     rows = []
+    strategy = strategy_for(ledger['image_mode'], previous=ledger)
+    profiles = drawing_plan(figures(ledger['document']), strategy, ledger.get('image_format', 'svg')) if strategy else {}
     for (fid, sid, attempt, group), source, entry, record, _ in _review_rows(ledger):
         if record['state'] == 'validated':
             continue
@@ -1117,6 +1133,9 @@ def review_template(ledger):
                'status': None, 'notes': [], 'checks': dict.fromkeys(CHECKS),
                'allowed_statuses': allowed_statuses(entry),
                'view_files': {'source': source, 'png': review_png}}
+        key = fid if sid is None else f'{fid}:{sid}'
+        if key in profiles:
+            row['drawing_profile'] = profiles[key]
         if sid is not None or group:
             row['subfigure_id'] = sid
         if group:
@@ -1658,13 +1677,13 @@ def main():
         p.add_argument('source',help='Reviewed document with host figure_task annotations')
         if command!='complete':
             p.add_argument('--image-mode',choices=['ignore','preserve','redraw'])
+            p.add_argument('--image-format',choices=IMAGE_FORMATS,default='svg')
             p.add_argument('--redraw-strategy',choices=STRATEGIES)
             p.add_argument('--response',help='Actual reply to the active image question')
         if command=='plan': p.add_argument('--text-output',help='Save independent text/formula/table result')
         elif command=='generate':
             p.add_argument('--output-dir',required=True)
             p.add_argument('--ledger',required=True)
-            p.add_argument('--image-format',choices=IMAGE_FORMATS,default='svg')
             p.add_argument('--preview-dir',help='Optional internal preview directory outside output-dir')
             p.add_argument('--reuse-from')
             p.add_argument('--disallow-handwriting-fallback', action='store_true')
@@ -1683,7 +1702,7 @@ def main():
     source=Path(args.source).resolve()
     document=json.loads(source.read_text(encoding='utf-8'))
     if args.command=='plan':
-        result=plan(document,mode=args.image_mode,response=args.response,redraw_strategy=args.redraw_strategy)
+        result=plan(document,mode=args.image_mode,response=args.response,redraw_strategy=args.redraw_strategy,image_format=args.image_format)
         if args.text_output: write_json(args.text_output,text_document(document))
         print(json.dumps(result,ensure_ascii=False,indent=2))
     elif args.command=='generate':
