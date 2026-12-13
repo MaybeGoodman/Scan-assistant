@@ -86,9 +86,19 @@ class FigureFlowTests(unittest.TestCase):
         self.assertEqual(result['blocks'],self.doc['blocks'])
         self.assertFalse((self.root/'images').exists())
 
+    def test_strategy_and_fallback(self):
+        self.assertEqual(len(plan(self.doc)['questions'][0]['options']), 4)
+        ledger = generate(self.doc, self.root, self.root/'images', response='D')
+        self.assertEqual(ledger['redraw_strategy'], 'semantic')
+        self.assertEqual(ledger['image_fallback'], 'original')
+        with self.assertRaisesRegex(ValueError, 'redraw_strategy'):
+            generate(self.doc, self.root, self.root/'images', previous=ledger, redraw_strategy='faithful')
+        result, _ = complete(ledger, reviews(ledger), self.root)
+        self.assertEqual(result['figure_processing']['redraw_strategy'], 'semantic')
+
     def test_case2_one_figure_confirmation_and_real_black_white_files(self):
         self.assertEqual(plan(self.doc)['status'],'awaiting_confirmation')
-        with self.assertRaisesRegex(ValueError,'是 / 否'): generate(self.doc,self.root,self.root/'images')
+        with self.assertRaisesRegex(ValueError,'D. 按题意重绘'): generate(self.doc,self.root,self.root/'images')
         ledger=generate(self.doc,self.root,self.root/'images',response='是')
         self.assertEqual(ledger['records'][0]['state'],'awaiting_validation')
         with Image.open(self.root/ledger['records'][0]['attempts'][0]['review_preview_path']) as image:

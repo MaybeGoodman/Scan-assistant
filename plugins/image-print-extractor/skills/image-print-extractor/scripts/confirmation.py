@@ -37,7 +37,9 @@ GENERATE_LETTERS = {'a': True, 'b': False}
 NEGATIONS = ('不要', '不用', '不需要', '无需', '不生成', '别', '不画', '不重绘', '忽略', '跳过', '不')
 PRESERVE_KEYS = ('保留原图', '原图保留', '用原图', '原图即可', '保留图片原样')
 NEGATED_PRESERVE = re.compile(r'(?:不要|不用|不需要|无需|别|不)\s*(?:保留原图|原图保留|用原图|保留图片原样|保留|用)?\s*原图')
-REDRAW_KEYS = ('重绘', '重新绘制', '重画', '画出来', '画一下', '也要', '要图', '图也生成', '图片也处理', '绘制')
+REDRAW_KEYS = ('重新生成', '图也一并生成', '自行生成', '按题意生成', '生成图片', '生成插图',
+               '自行设计', '自由创作', '文字和图片都提取', '忠实还原', '按原图还原',
+               '重绘', '重新绘制', '重画', '画出来', '画一下', '也要', '要图', '图也生成', '图片也处理', '绘制')
 # Single-question image reply sets (previously duplicated in figure_workflow.py).
 REPLY_YES = {'是', '可以', '需要', '继续', '要', '重绘', '重新绘制', '帮我画出来', '图片也处理', '图也生成',
              '好', '行', '对', '嗯', '没问题', '可', '画', '重画', '都要', '需要重绘', '要重绘', 'yes', 'y', 'ok', 'okay'}
@@ -61,6 +63,46 @@ IMAGE_LABELS = {'重新绘制插图': 'redraw', '重新绘制': 'redraw', '不�
                 '重新绘制，失败或照片时保留原图': 'redraw:original',
                 '重新绘制(失败或照片时保留原图)': 'redraw:original',
                 '重新绘制插图(失败或照片时保留原图)': 'redraw:original'}
+
+
+STRATEGIES = ('semantic', 'faithful')
+IMAGE_OPTIONS = {
+    'D': '按题意重绘，失败或照片保留原图（推荐）',
+    'A': '按题意重绘，失败处留占位',
+    'C': '保留原图',
+    'B': '省略插图',
+}
+WORD_OPTIONS = {'A': '生成可编辑 Word（.docx）', 'B': '直接输出提取内容'}
+
+
+def questions(count, *, word=False, image=True):
+    if count < 0:
+        raise ValueError('插图组数不能为负数')
+    items = []
+    if word:
+        items.append(('word', '请选择输出格式', WORD_OPTIONS))
+    if image and count:
+        items.append(('image', f'检测到约 {count} 组教学插图，请选择处理方式', IMAGE_OPTIONS))
+    return [{'id': key, 'title': title, 'options': [
+        {'id': code, 'label': label} for code, label in options.items()]}
+        for key, title, options in items]
+
+
+def strategy_for(mode, strategy=None, previous=None):
+    if mode != 'redraw':
+        if strategy is not None:
+            raise ValueError('redraw_strategy 仅适用于 redraw')
+        return None
+    if previous is not None:
+        saved = previous.get('redraw_strategy', 'faithful')
+        if strategy is not None and strategy != saved:
+            raise ValueError('重试不能改变 redraw_strategy')
+        strategy = saved
+    if strategy is None:
+        return 'semantic'
+    if strategy not in STRATEGIES:
+        raise ValueError('未知 redraw_strategy')
+    return strategy
 
 
 def normalize(text):
@@ -124,6 +166,10 @@ def fallback_fragment(fragment):
 
 
 def image_value(fragment):
+    if compact(fragment) in {'按题意生成', '根据题意生成', '按题意自由创作', '按题意自行生成'}:
+        return 'redraw'
+    if re.fullmatch(r'(?:请)?省略(?:所有|全部)?(?:插图|图片|图)', compact(fragment)):
+        return 'ignore'
     if compact(fragment) in IMAGE_LABELS:
         return IMAGE_LABELS[compact(fragment)]
     negated_preserve = bool(NEGATED_PRESERVE.search(fragment))
@@ -214,6 +260,10 @@ def parse(response, ask):
     if not asked or set(ask) - set(ITEMS):
         raise ValueError('ask 只能包含 word、image、generate、image_format')
     text = normalize(response)
+    text = re.sub(r'(?:不要|不用|无需)按原图(?:还原|重绘)?(?=[,， ]*按题意)', '', text)
+    for labels in (IMAGE_OPTIONS, WORD_OPTIONS):
+        for code, label in labels.items():
+            text = text.replace(normalize(code + '. ' + label), normalize(label))
     detected_format = image_format_value(text, allow_bare_both=(asked == ['image_format']))
     found = {item: set() for item in asked}
 
@@ -294,6 +344,8 @@ def parse(response, ask):
             record('image', image)
     if 'image_format' in asked and detected_format is not None:
         found['image_format'].add(detected_format)
+    if 'image' in found and 'redraw:original' in found['image'] and ('留占位' in text or NEGATED_PRESERVE.search(text)):
+        found['image'].add('invalid')
     if 'image' in found and found['image'] == {'redraw', 'redraw:original'}:
         found['image'] = {'redraw:original'}  # e.g. "重绘，失败时保留原图"
     result = {'word': None, 'image_mode': None, 'image_fallback': None, 'ambiguous': []}
@@ -314,6 +366,8 @@ def parse(response, ask):
             else:
                 result['image_mode'] = 'redraw' if value.startswith('redraw') else value
                 if result['image_mode'] == 'redraw':
+                    faithful = re.search(r'忠实|高保真|按原图|保持(?:原图)?(?:比例|器材外形)|与原图一致|原样重绘', text)
+                    result['redraw_strategy'] = 'faithful' if faithful else 'semantic'
                     result['image_fallback'] = 'original' if value == 'redraw:original' else 'placeholder'
         else:
             result['ambiguous'].append(item)
@@ -325,11 +379,18 @@ def main():
         sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
+    q = sub.add_parser('questions')
+    q.add_argument('--count', type=int, required=True)
+    q.add_argument('--word', action='store_true')
+    q.add_argument('--no-image', action='store_true')
     p = sub.add_parser('parse')
     p.add_argument('--ask', required=True, help='word, image, generate or a comma list: the items actually asked')
     p.add_argument('--response', required=True, help="The user's actual reply in the current chat")
     args = parser.parse_args()
     try:
+        if args.command == 'questions':
+            print(json.dumps(questions(args.count, word=args.word, image=not args.no_image), ensure_ascii=False))
+            return
         result = parse(args.response, [part.strip() for part in args.ask.split(',') if part.strip()])
     except ValueError as exc:
         print(json.dumps({'error': str(exc)}, ensure_ascii=False))

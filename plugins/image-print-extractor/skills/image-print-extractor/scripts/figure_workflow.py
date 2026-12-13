@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import sys
 from _common import local_path, read_json, replace_atomic, sha256, write_new as write_json
-from confirmation import reply_mode
+from confirmation import STRATEGIES, parse, questions, reply_mode, strategy_for
 from export_page import image_source
 import figure_drawing as drawing_engine
 from figure_drawing import (
@@ -23,7 +23,7 @@ from figure_drawing import (
     render_placeholder_tile, safe_svg, verify_unchanged_regions, verify_unchanged_svg_regions,
 )
 
-PROMPT = '是否需要识别并重新绘制其中的图片？是 / 否'
+
 CORE_TYPES = {'geometry','coordinates','function','motion','force','circuit','optics',
               'apparatus','structure','flowchart','wave','trajectory','biology','illustration'}
 TYPES = CORE_TYPES | {'photo','table','formula','watermark','qr','logo','advertisement','decoration','unknown'}
@@ -185,19 +185,29 @@ def preservable(figure):
     return figure['figure_type'] not in {'table','formula'}
 
 
-def plan(document, *, mode=None, response=None):
+def plan(document, *, mode=None, response=None, redraw_strategy=None):
     candidates = figures(document)
     if mode not in {None,'ignore','preserve','redraw'}:
         raise ValueError('Unknown image mode')
-    answered = reply_mode(response)
+    reply = parse(response, ['image']) if response is not None else {}
+    if reply.get('ambiguous'):
+        raise ValueError('请明确插图选项')
+    answered = reply.get('image_mode')
+    if redraw_strategy and answered == 'redraw' and redraw_strategy != reply['redraw_strategy']:
+        raise ValueError('重绘策略与回复冲突')
     if mode is not None and answered is not None and mode!=answered:
         raise ValueError('Conflicting current-task image choices')
     choice = mode or answered
     valid = [f['figure_id'] for f in candidates if eligible(f)]
     if choice is None and valid:
+        menu = questions(len(valid))
+        prompt = menu[0]['title'] + '\n' + '\n'.join(
+            f"{item['id']}. {item['label']}" for item in menu[0]['options'])
         return {'task_id':document['figure_task']['task_id'],'status':'awaiting_confirmation',
-                'image_mode':None,'prompt':PROMPT,'figure_ids':valid}
+                'image_mode':None,'prompt':prompt,'questions':menu,'figure_ids':valid}
     return {'task_id':document['figure_task']['task_id'],'status':'ready' if valid or choice=='preserve' else 'no_figures',
+            'redraw_strategy':strategy_for(choice, redraw_strategy or reply.get('redraw_strategy')),
+            'image_fallback':reply.get('image_fallback'),
             'image_mode':choice or 'ignore','prompt':None,'figure_ids':valid,
             'uncertain_figures':[f['figure_id'] for f in candidates if f['relation']=='unknown' or f['figure_type']=='unknown']}
 
@@ -878,11 +888,18 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
 
 
 def generate(document, base, output_dir, *, mode=None, response=None, previous=None, font_path=None,
-             image_fallback=None, disallow_handwriting_fallback=False, reuse_from=None,
+             image_fallback=None, redraw_strategy=None, disallow_handwriting_fallback=False, reuse_from=None,
              image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
-    choice = plan(document,mode=mode,response=response)
+    if previous and mode is None and response is None:
+        mode = previous['image_mode']
+    choice = plan(document,mode=mode,response=response,redraw_strategy=redraw_strategy)
     if choice['status']=='awaiting_confirmation':
-        raise ValueError(PROMPT)
+        raise ValueError(choice['prompt'])
+    strategy = strategy_for(choice['image_mode'], choice['redraw_strategy'] if response is not None else redraw_strategy, previous)
+    if image_fallback is None:
+        image_fallback = choice['image_fallback'] or (previous or {}).get('image_fallback')
+    elif choice['image_fallback'] and image_fallback != choice['image_fallback']:
+        raise ValueError('图片回退方式与回复冲突')
     fallback = fallback_choice(choice['image_mode'],image_fallback)
     image_format = normalize_image_format(image_format)
     base, output_dir = Path(base).resolve(),Path(output_dir).resolve()
@@ -902,12 +919,14 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
         ledger['preview_dir'] = prv_dir.relative_to(base).as_posix()
     candidates = figures(document)
     renderer = render_fingerprint(font_path, disallow_handwriting_fallback, image_format=image_format) if choice['image_mode'] == 'redraw' else None
-    ledger.update(asset_base=str(base), renderer=renderer, font_path=str(font_path) if font_path else None)
+    ledger.update(redraw_strategy=strategy, asset_base=str(base), renderer=renderer, font_path=str(font_path) if font_path else None)
     reused_records, reuse_base = {}, base
     reused_defs = {}
     if reuse_from:
         old_ledger, reuse_base = load_reuse(reuse_from, base)
-        if old_ledger.get('image_mode') == choice['image_mode']:
+        if (old_ledger.get('image_mode') == choice['image_mode']
+                and strategy_for(choice['image_mode'], previous=old_ledger) == strategy
+                and old_ledger.get('image_fallback', 'placeholder') == fallback):
             reused_records = {r['figure_id']: r for r in old_ledger['records']}
             reused_defs = {f['figure_id']: f for f in figures(old_ledger['document'])}
     if previous:
@@ -1429,6 +1448,7 @@ def complete(ledger, reviews, base, *, font_path=None):
     result['blocks']=blocks
     result['figure_processing']={'task_id':ledger['task_id'],'image_mode':ledger['image_mode'],
                                 'image_format':image_format,'status':'completed',
+                                 'redraw_strategy':strategy_for(ledger['image_mode'], previous=ledger),
                                 'image_fallback':fallback,
                                 'failed_figures':[r['figure_id'] for r in ledger['records'] if r['failed']],
                                 'skipped_photos':[r['figure_id'] for r in ledger['records'] if r['state']=='skipped_photo'],
@@ -1510,6 +1530,7 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
         'repaired_targets': list(targets),
         'image_mode': previous_ledger['image_mode'],
         'image_format': image_format,
+        'redraw_strategy': strategy_for(previous_ledger['image_mode'], previous=previous_ledger),
         'image_fallback': previous_ledger.get('image_fallback', 'placeholder'),
         'disallow_handwriting_fallback': previous_ledger.get('disallow_handwriting_fallback', False),
         'enforce_key_facts': enforce_key_facts,
@@ -1637,6 +1658,7 @@ def main():
         p.add_argument('source',help='Reviewed document with host figure_task annotations')
         if command!='complete':
             p.add_argument('--image-mode',choices=['ignore','preserve','redraw'])
+            p.add_argument('--redraw-strategy',choices=STRATEGIES)
             p.add_argument('--response',help='Actual reply to the active image question')
         if command=='plan': p.add_argument('--text-output',help='Save independent text/formula/table result')
         elif command=='generate':
@@ -1661,14 +1683,14 @@ def main():
     source=Path(args.source).resolve()
     document=json.loads(source.read_text(encoding='utf-8'))
     if args.command=='plan':
-        result=plan(document,mode=args.image_mode,response=args.response)
+        result=plan(document,mode=args.image_mode,response=args.response,redraw_strategy=args.redraw_strategy)
         if args.text_output: write_json(args.text_output,text_document(document))
         print(json.dumps(result,ensure_ascii=False,indent=2))
     elif args.command=='generate':
         if Path(args.ledger).exists(): raise FileExistsError(args.ledger)
         if args.review_template and Path(args.review_template).exists(): raise FileExistsError(args.review_template)
         previous=json.loads(Path(args.previous).read_text(encoding='utf-8')) if args.previous else None
-        ledger=generate(document,source.parent,args.output_dir,mode=args.image_mode,response=args.response,
+        ledger=generate(document,source.parent,args.output_dir,mode=args.image_mode,response=args.response,redraw_strategy=args.redraw_strategy,
                         previous=previous,font_path=args.font,image_fallback=args.image_fallback,
                         reuse_from=args.reuse_from, disallow_handwriting_fallback=args.disallow_handwriting_fallback,
                         image_format=args.image_format, preview_dir=args.preview_dir,
