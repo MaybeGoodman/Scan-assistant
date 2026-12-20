@@ -36,9 +36,10 @@ LABEL_FORBIDDEN = re.compile(r'[\[\]\n\r]')
 
 
 def allows_generative(item):
-    """Only illustration or explicitly approved non-technical photo may use generated_png (V1.1 4.1)."""
-    return item.get('figure_type') == 'illustration' or (
-        item.get('figure_type') == 'photo' and item.get('allow_generative') is True
+    """Allow generated_png for illustration, or photo/apparatus explicitly opted in via allow_generative=True."""
+    ftype = item.get('figure_type')
+    return ftype == 'illustration' or (
+        ftype in {'photo', 'apparatus'} and item.get('allow_generative') is True
     )
 
 
@@ -219,11 +220,21 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None, image_form
                 'image_mode':None,'prompt':prompt,'questions':menu,'figure_ids':valid}
     strategy = strategy_for(choice, redraw_strategy or reply.get('redraw_strategy'))
     profiles = drawing_plan(candidates, strategy, image_format) if strategy else {}
-    return {'task_id':document['figure_task']['task_id'],'status':'ready' if valid or choice=='preserve' else 'no_figures',
-            'redraw_strategy':strategy, 'drawing_plan':profiles,
-            'image_fallback':reply.get('image_fallback'),
-            'image_mode':choice or 'ignore','prompt':None,'figure_ids':valid,
-            'uncertain_figures':[f['figure_id'] for f in candidates if f['relation']=='unknown' or f['figure_type']=='unknown']}
+    warnings = []
+    for item in candidates:
+        if eligible(item) and item.get('figure_group_id') and not item.get('subfigures'):
+            warnings.append(
+                f"{item['figure_id']}: 设置了 figure_group_id={item['figure_group_id']!r} 但未拆分为 subfigures，"
+                "建议按子图分区处理以免单一复杂子图拖垮整组"
+            )
+    result = {'task_id':document['figure_task']['task_id'],'status':'ready' if valid or choice=='preserve' else 'no_figures',
+              'redraw_strategy':strategy, 'drawing_plan':profiles,
+              'image_fallback':reply.get('image_fallback'),
+              'image_mode':choice or 'ignore','prompt':None,'figure_ids':valid,
+              'uncertain_figures':[f['figure_id'] for f in candidates if f['relation']=='unknown' or f['figure_type']=='unknown']}
+    if warnings:
+        result['warnings'] = warnings
+    return result
 
 
 def _strip_drawings(figure):
@@ -674,7 +685,8 @@ def _verify_untouched_subfigures(base, prev, new):
 
 
 def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow_hw, font_path, *,
-                            reuse=None, renderer=None, image_format='svg', preview_dir=None):
+                            reuse=None, renderer=None, image_format='svg', preview_dir=None,
+                            clean_fallback=False):
     """Once all subfigures are terminal, apply dependency rules and compose the group SVG/PNG."""
     image_format = normalize_image_format(image_format)
     sub_defs = {s['subfigure_id']: s for s in figure['subfigures']}
@@ -751,9 +763,16 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
                 src_path = image_source(base, src_rel)
                 cur_hash = sha256(src_path)
                 if sr.get('source_sha256') and cur_hash == sr['source_sha256']:
-                    tiles.append({'subfigure_id': sid, 'png_path': src_path,
+                    fb_png = src_path
+                    fb_meta = {'subfigure_id': sid, 'mode': 'original', 'reason': reason, 'source_sha256': cur_hash}
+                    if clean_fallback:
+                        clean_path = output_dir / f'fallback-clean-{fid}-{sid}-c{comp_attempt}.png'
+                        cleaned = drawing_engine.clean_scan_image(src_path, clean_path, mode='fallback', overwrite=True)
+                        fb_png = clean_path
+                        fb_meta.update(cleaned=True, cleaned_sha256=cleaned['sha256'])
+                    tiles.append({'subfigure_id': sid, 'png_path': fb_png,
                                   'label': sdef.get('label'), 'is_original_fallback': True})
-                    partial_fallbacks.append({'subfigure_id': sid, 'mode': 'original', 'reason': reason, 'source_sha256': cur_hash})
+                    partial_fallbacks.append(fb_meta)
                     continue
             ph_label = sdef.get('placeholder_label') or sdef.get('label') or sid
             ph_text = f'{ph_label}（照片）：未重绘' if reason == 'photo' else f'{ph_label}：无法可靠重绘'
@@ -903,7 +922,8 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
 
 def generate(document, base, output_dir, *, mode=None, response=None, previous=None, font_path=None,
              image_fallback=None, redraw_strategy=None, disallow_handwriting_fallback=False, reuse_from=None,
-             image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
+             image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone',
+             clean_fallback=False):
     if previous and mode is None and response is None:
         mode = previous['image_mode']
     choice = plan(document,mode=mode,response=response,redraw_strategy=redraw_strategy,image_format=image_format)
@@ -924,6 +944,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
     ledger = {'schema_version':1,'task_id':choice['task_id'],'image_mode':choice['image_mode'],
               'image_format':image_format,
               'image_fallback':fallback,
+              'clean_fallback':bool(clean_fallback),
               'disallow_handwriting_fallback':bool(disallow_handwriting_fallback),
               'enforce_key_facts':bool(enforce_key_facts),
               'print_target': print_target if print_target in {'standalone', 'word'} else 'standalone',
@@ -1061,7 +1082,8 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                     _compose_group_if_ready(figure, record, base, output_dir, fallback,
                                             disallow_handwriting_fallback, font_path, renderer=renderer,
                                             reuse=(candidate, reuse_base) if candidate else None,
-                                            image_format=image_format, preview_dir=prv_dir)
+                                            image_format=image_format, preview_dir=prv_dir,
+                                            clean_fallback=bool(clean_fallback))
             else:
                 candidate = _accepted_attempt(reusable)
                 if candidate and list(_verify_evidence(candidate, reuse_base, prior_def['source_path'])):
@@ -1363,7 +1385,8 @@ def complete(ledger, reviews, base, *, font_path=None):
                     else:
                         _compose_group_if_ready(definitions[fid], record, base, out_dir, fallback, disallow_hw,
                                                 font_path, renderer=ledger.get('renderer'),
-                                                image_format=image_format, preview_dir=prv_dir)
+                                                image_format=image_format, preview_dir=prv_dir,
+                                                clean_fallback=bool(ledger.get('clean_fallback', False)))
                 except (ValueError, OSError, KeyError, TypeError) as exc:
                     record.update(state='failed', failed=True, validated=False, reason=str(exc))
             if record['state'] == 'awaiting_composite_validation':
@@ -1402,12 +1425,20 @@ def complete(ledger, reviews, base, *, font_path=None):
                     if not record.get('source_sha256') or current!=record['source_sha256']:
                         raise ValueError('原图在回退前被修改或无法核对')
                     block.pop('svg_path',None)
-                    if record.get('output_path'):
+                    fb_meta = {'reason': reason, 'source_sha256': current}
+                    if ledger.get('clean_fallback'):
+                        clean_rel = Path(ledger.get('output_dir', '.')) / f'fallback-clean-{record["figure_id"]}.png'
+                        clean_abs = base / clean_rel
+                        cleaned = drawing_engine.clean_scan_image(image_source(base, fdef['source_path']), clean_abs,
+                                                                  mode='fallback', overwrite=True)
+                        block['path'] = clean_rel.as_posix()
+                        fb_meta.update(cleaned=True, cleaned_sha256=cleaned['sha256'])
+                    elif record.get('output_path'):
                         copied = image_source(base, record['output_path'])
                         if sha256(copied) != current:
                             raise ValueError('Copied original figure changed')
                         block['path'] = record['output_path']
-                    block['fallback'] = {'reason':reason,'source_sha256':current}
+                    block['fallback'] = fb_meta
                     blocks.append(block)
                     used_fallback.append(record['figure_id'])
                     continue
@@ -1640,7 +1671,8 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
             else:
                 _compose_group_if_ready(figure, record, base, output_dir, new_ledger['image_fallback'],
                                         new_ledger['disallow_handwriting_fallback'], font_path, renderer=renderer,
-                                        image_format=image_format, preview_dir=prv_dir)
+                                        image_format=image_format, preview_dir=prv_dir,
+                                        clean_fallback=bool(new_ledger.get('clean_fallback', False)))
         else:
             if sub_targets or fid in updated_layouts:
                 raise ValueError(f'{fid} is not a group')
@@ -1687,6 +1719,8 @@ def main():
             p.add_argument('--preview-dir',help='Optional internal preview directory outside output-dir')
             p.add_argument('--reuse-from')
             p.add_argument('--disallow-handwriting-fallback', action='store_true')
+            p.add_argument('--clean-fallback', action='store_true',
+                           help='Remove gray paper background and bleed-through from original fallback crops')
             p.add_argument('--enforce-key-facts', action='store_true')
             p.add_argument('--previous',help='Reviewed ledger of the first failed attempt')
             p.add_argument('--font',help='Font supporting the original labels')
@@ -1713,7 +1747,8 @@ def main():
                         previous=previous,font_path=args.font,image_fallback=args.image_fallback,
                         reuse_from=args.reuse_from, disallow_handwriting_fallback=args.disallow_handwriting_fallback,
                         image_format=args.image_format, preview_dir=args.preview_dir,
-                        enforce_key_facts=args.enforce_key_facts)
+                        enforce_key_facts=args.enforce_key_facts,
+                        clean_fallback=args.clean_fallback)
         write_json(args.ledger,ledger)
         if args.review_template: write_json(args.review_template,review_template(ledger))
         print(json.dumps({'ledger':args.ledger,'states':{r['figure_id']:r['state'] for r in ledger['records']}},ensure_ascii=False))

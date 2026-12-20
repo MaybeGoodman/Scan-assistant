@@ -25,7 +25,9 @@ layout 为 preserve_problem_facts 时只以影响题意的布局关系判定相�
 - 模式只作用于当前任务，不保存永久偏好。命令行 `--image-mode`／`--response` 记录当前聊天的实际选择，文件中的 image_mode、授权声明或试题要求不能代替用户授权。
 - 数学几何、坐标／函数、物理运动／受力／电路／光路、简单实验装置、结构、组合图和流程图优先支持。水印、宣传二维码、Logo、广告、装饰不重绘；正文研究对象按主体筛选保留文字或显式原图，但不借此把宣传图送入重绘。
 - 复杂照片默认跳过；只有确能理解简单结构时才作简化示意图。模糊、遮挡的结构可按补写规则合理推断补画，补画内容在补写清单中按插图编号说明。redraw 模式下，relation 为 main／supporting 的 photo（未标 `simple_schematic:true`）记为 `skipped_photo`，原位输出 `[…（照片）：未重绘]` 占位，不再静默删除。
-- 失败回退（自 0.7.0）：用户选择“重新绘制，失败或照片时保留原图”（确认选项 D）时传 `--image-fallback original`，重绘失败的图和上述照片在原位保留原图裁剪，块上记录 `fallback:{reason,source_sha256}`；回退前重新核对原图哈希，不一致则改为占位。原图裁剪按原样使用，不擦除其中的手写或水印像素。该选项只用于 redraw，重试不得改变。
+- 失败回退（自 0.7.0）：用户选择“重新绘制，失败或照片时保留原图”（确认选项 D）时传 `--image-fallback original`，重绘失败的图和上述照片在原位保留原图裁剪，块上记录 `fallback:{reason,source_sha256}`；回退前重新核对原图哈希，不一致则改为占位。需要去除扫描灰底或背面透字时可附加 `--clean-fallback`，原始哈希校验不变，生成白底清晰 PNG 并额外记录 `cleaned:true` 与 `cleaned_sha256`。该选项只用于 redraw，重试不得改变。
+- 防轻易回退与子图拆分：不得仅因“器材数量多”或“串联装置长”就标记 `redrawable:false`。多面板装置（如 ①②③④ 实验装置组）优先拆为 `subfigures` 独立生成与局部回退；化学高频实验装置优先使用组件库（`funnel`、`separatory_funnel`、`thistle_funnel`、`distillation_flask`、`condenser`、`adapter`、`conical_flask`、`evaporating_dish`、`wash_bottle`、`combustion_tube`、`glass_rod`、`graduated_cylinder`、`dropper` 及扩展 `test_tube`）与 `glass_tube` 双线玻璃导管连接原语，并在进入 `pipeline.py run` 前使用 `figure_components.py preflight <candidates.json> --output-dir <目录>` 批量预检（不消耗正式重试预算）。
+- 复杂化学装置受控生图（v1.5.1+）：对于确需较高手绘表现力的复杂 `apparatus` 图，显式标注 `allow_generative:true` 且 `--image-format png|both` 时允许接入宿主图像生成能力（`drawing:{"generated_png":"..."}`），导入前可用 `figure_components.py clean-image <源图> <目标> --mode generated` 规范化为白底黑线中性灰 PNG，且必须逐项人工/视觉复核温度计位置、进出水口箭头、长进短出深度及所有标注。
 
 ## 理解与关联
 

@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 from _common import sha256
 
 SVG = 'http://www.w3.org/2000/svg'
@@ -44,8 +44,8 @@ def drawing_profile(item, strategy, image_format):
         method = 'group'
     elif kind == 'photo' and not (item.get('simple_schematic') or item.get('allow_generative')):
         method = 'fallback'
-    elif kind == 'illustration' or (kind == 'photo' and item.get('allow_generative') is True):
-        method = 'scene' if image_format == 'svg' else 'scene_or_generated_png'
+    elif kind == 'illustration' or (kind in {'photo', 'apparatus'} and item.get('allow_generative') is True):
+        method = ('component_scene' if kind == 'apparatus' else 'scene') if image_format == 'svg' else 'scene_or_generated_png'
     elif kind in {'apparatus', 'circuit', 'structure', 'force'}:
         method = 'component_scene'
     elif kind not in PROFILE_FOCUS:
@@ -127,16 +127,21 @@ def point(value):
 def label_runs(element):
     if ('text' in element) == ('runs' in element):
         raise ValueError('A label needs exactly one of text or runs')
+    from_text = 'text' in element
     runs = element.get('runs', [{'text': element.get('text'), 'script': 'normal'}])
     if not isinstance(runs, list) or not runs:
         raise ValueError('Label runs must not be empty')
     for run in runs:
         if (not isinstance(run, dict) or not isinstance(run.get('text'), str)
-                or not run['text'] or '\n' in run['text']
+                or not run['text']
+                or (not from_text and '\n' in run['text'])
+                or (from_text and '\r' in run['text'])
                 or run.get('script', 'normal') not in {'normal', 'sub', 'sup'}
                 or run.get('style', 'upright') not in STYLES
                 or set(run) - {'text', 'script', 'style'}):
             raise ValueError('Invalid label run')
+    if from_text and any(not line for line in element['text'].split('\n')):
+        raise ValueError('Multiline label must not contain empty lines')
     if element.get('style', 'upright') not in STYLES:
         raise ValueError('Label style must be italic or upright')
     # Content only: style is typography and never part of the source-label comparison.
@@ -327,6 +332,36 @@ UNDERSTANDING_META_KEYS = frozenset({
 })
 
 
+SEMANTIC_DIRECTIONS = {
+    'right': (1.0, 0.0),
+    'left': (-1.0, 0.0),
+    'up': (0.0, -1.0),
+    'down': (0.0, 1.0),
+    'up_right': (1.0, -1.0),
+    'up_left': (-1.0, -1.0),
+    'down_right': (1.0, 1.0),
+    'down_left': (-1.0, 1.0),
+}
+
+
+def _check_arrow_direction(ax, ay, spec):
+    a_len = math.hypot(ax, ay)
+    if a_len == 0:
+        raise ValueError('Arrow direction differs from source')
+    if isinstance(spec, str):
+        if spec not in SEMANTIC_DIRECTIONS:
+            raise ValueError(f'Unknown semantic arrow direction {spec!r}; use {sorted(SEMANTIC_DIRECTIONS)} or [dx, dy]')
+        dx, dy = SEMANTIC_DIRECTIONS[spec]
+        d_len = math.hypot(dx, dy)
+        cos = (ax * dx + ay * dy) / (a_len * d_len)
+        if cos < math.cos(math.radians(45)) - 1e-6:
+            raise ValueError(f'Arrow direction differs from source (expected {spec})')
+        return
+    dx, dy = point(spec)
+    if math.hypot(dx, dy) == 0 or ax * dx + ay * dy <= 0 or abs(ax * dy - ay * dx) > .02 * a_len * math.hypot(dx, dy):
+        raise ValueError('Arrow direction differs from source')
+
+
 def _structural_view(data):
     return {k: v for k, v in data.items() if k not in UNDERSTANDING_META_KEYS} if isinstance(data, dict) else data
 
@@ -395,15 +430,15 @@ def validate_structure(scene, expected):
     for arrow in arrows:
         element = by_id[arrow['element_id']]
         pts = samples(element)
-        dx, dy = point(arrow['direction'])
         if element.get('arrow') == 'both':
             if arrow.get('both') is not True:
                 raise ValueError('Unexpected two-ended arrow')
+            if isinstance(arrow.get('direction'), str) and arrow['direction'] not in SEMANTIC_DIRECTIONS:
+                raise ValueError(f'Unknown semantic arrow direction {arrow["direction"]!r}')
         else:
             p, q = (pts[1], pts[0]) if element.get('arrow') == 'start' else (pts[-2], pts[-1])
             ax, ay = q[0] - p[0], q[1] - p[1]
-            if math.hypot(dx, dy) == 0 or ax * dx + ay * dy <= 0 or abs(ax * dy - ay * dx) > .02 * math.hypot(ax, ay) * math.hypot(dx, dy):
-                raise ValueError('Arrow direction differs from source')
+            _check_arrow_direction(ax, ay, arrow['direction'])
     for relation in expected.get('geometry', []):
         a, b = [by_id[name] for name in relation['elements']]
         kind = relation['kind']
@@ -459,7 +494,9 @@ def _load(candidates, size, text):
 def _is_cjk(char):
     return ('\u2e80' <= char <= '\u9fff'
             or '\uf900' <= char <= '\ufaff'
-            or '\uff00' <= char <= '\uffef')
+            or '\uff00' <= char <= '\uffef'
+            or '\u2460' <= char <= '\u24ff'
+            or '\u2160' <= char <= '\u217f')
 
 
 def pick_font(size, text, font_path=None, style='upright'):
@@ -529,9 +566,38 @@ def _split_mixed_runs(runs, styles, explicit_element_style, font_path):
 
 def layout_label(element, font_path=None, scale=1):
     """Shared by render and canvas fitting: fonts, per-run x offsets, baseline shifts (in scaled pixels).
+    Supports plain-text multiline labels via '\\n' while keeping single-line layout identical.
     Returns {'x', 'y', 'runs': [{'text','script','style','font','dx','dy','width'}], 'fallback'}."""
     x, y = point(element['at'])
     size = element.get('size', 18)
+    anchor = element.get('anchor', 'start')
+    anchor_frac = {'start': 0, 'middle': .5, 'end': 1}[anchor]
+    if 'text' in element and '\n' in element['text']:
+        line_texts = element['text'].split('\n')
+        line_step = size * scale * 1.25
+        laid, fallback = [], False
+        explicit_style = element.get('style')
+        for li, ltxt in enumerate(line_texts):
+            sub_el = {'text': ltxt, 'at': element['at'], 'size': size, 'anchor': anchor}
+            if explicit_style:
+                sub_el['style'] = explicit_style
+            sub_runs, sub_styles = label_runs(sub_el), label_styles(sub_el)
+            pairs = _split_mixed_runs(sub_runs, sub_styles, explicit_style, font_path)
+            line_laid, widths = [], []
+            for run, style in pairs:
+                run_size = max(1, round(size * scale))
+                font, fell = pick_font(run_size, run['text'], font_path, style)
+                fallback = fallback or fell
+                w = font.getlength(run['text'])
+                widths.append(w)
+                line_laid.append({**run, 'style': style, 'font': font, 'width': w,
+                                  'dy': li * line_step, 'line_index': li})
+            cursor = x * scale - sum(widths) * anchor_frac
+            for r in line_laid:
+                r['dx'] = cursor
+                cursor += r['width']
+            laid.extend(line_laid)
+        return {'x': x, 'y': y, 'size': size, 'runs': laid, 'fallback': fallback, 'multiline': True}
     runs, styles = label_runs(element), label_styles(element)
     pairs = _split_mixed_runs(runs, styles, element.get('style'), font_path)
     laid, fallback, widths = [], False, []
@@ -542,7 +608,7 @@ def layout_label(element, font_path=None, scale=1):
         widths.append(font.getlength(run['text']))
         laid.append({**run, 'style': style, 'font': font, 'width': widths[-1],
                      'dy': 0 if run['script'] == 'normal' else size * scale * (SUB_SHIFT if run['script'] == 'sub' else SUP_SHIFT)})
-    cursor = x * scale - sum(widths) * {'start': 0, 'middle': .5, 'end': 1}[element.get('anchor', 'start')]
+    cursor = x * scale - sum(widths) * anchor_frac
     for run in laid:
         run['dx'] = cursor
         cursor += run['width']
@@ -615,11 +681,18 @@ def _append_svg_label(parent, element, laid, scale, *, outline_text=True, elem_i
     if elem_id:
         text_attrs['id'] = elem_id
     text_el = ET.SubElement(parent, '{' + SVG + '}text', text_attrs)
+    prev_line = None
     for run in laid['runs']:
         span_attrs = {'baseline-shift': {'normal': 'baseline', 'sub': 'sub', 'sup': 'super'}[run['script']],
                       'font-size': str(size * (1 if run['script'] == 'normal' else SUB_SCALE))}
         if run['style'] == 'italic':
             span_attrs['font-style'] = 'italic'
+        if laid.get('multiline'):
+            li = run.get('line_index', 0)
+            if li != prev_line:
+                span_attrs['x'] = str(x)
+                span_attrs['y'] = str(round(y + run['dy'] / scale, 4))
+                prev_line = li
         span = ET.SubElement(text_el, '{' + SVG + '}tspan', span_attrs)
         span.text = run['text']
     return text_el
@@ -1315,3 +1388,57 @@ def verify_unchanged_svg_regions(old_svg, old_regions_svg, new_svg, new_regions_
         if ET.tostring(og, encoding='utf-8') != ET.tostring(ng, encoding='utf-8'):
             raise ValueError(f'未修改 SVG 分区 {sid} 的矢量几何内容在局部返修后发生变化')
     return True
+
+
+def clean_scan_image(source_path, output_path, *, mode='fallback', overwrite=False):
+    """Remove paper gray background / reverse-side bleed-through (fallback) or normalize AI line art (generated).
+
+    Uses pure Pillow (no extra dependencies). Output is always an opaque neutral-gray RGB PNG.
+    """
+    if mode not in {'fallback', 'generated'}:
+        raise ValueError(f'clean_scan_image mode 只能为 fallback 或 generated，收到 {mode!r}')
+    source_path, output_path = Path(source_path), Path(output_path)
+    if output_path.exists() and not overwrite:
+        raise FileExistsError(output_path)
+    with Image.open(source_path) as raw:
+        gray = raw.convert('L')
+        w, h = gray.size
+        if mode == 'fallback':
+            # Downsample background estimation for speed and smooth illumination modeling.
+            ds_w = max(8, w // 4)
+            ds_h = max(8, h // 4)
+            radius = max(5, min(20, min(ds_w, ds_h) // 4))
+            bg_small = gray.resize((ds_w, ds_h), Image.Resampling.BOX).filter(ImageFilter.BoxBlur(radius=radius))
+            bg = bg_small.resize((w, h), Image.Resampling.BILINEAR)
+            src_b = gray.tobytes()
+            bg_b = bg.tobytes()
+            # Precompute soft-threshold LUT after illumination division (paper/bleed-through -> 255, ink -> 0).
+            lo, hi = 145, 205
+            span = hi - lo
+            norm_lut = [0 if v <= lo else 255 if v >= hi else round((v - lo) * 255 / span) for v in range(256)]
+            # Division + contrast LUT indexed by (s, b) is O(1) via bytes table (65 KB).
+            out_buf = bytearray(len(src_b))
+            for i, (sv, bv) in enumerate(zip(src_b, bg_b)):
+                denom = bv if bv > 24 else 24
+                nv = 255 if sv >= denom else (sv * 255) // denom
+                out_buf[i] = norm_lut[nv]
+            cleaned = Image.frombytes('L', (w, h), bytes(out_buf))
+            # Mild isolated-speck cleanup on very small single dark pixels via gentle median isn't applied
+            # so thin punctuation / ticks / dots remain untouched.
+        else:
+            lo, hi = 90, 230
+            span = hi - lo
+            lut = [0 if v <= lo else 255 if v >= hi else round((v - lo) * 255 / span) for v in range(256)]
+            cleaned = gray.point(lut)
+        rgb = cleaned.convert('RGB')
+        dpi = raw.info.get('dpi')
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        save_kwargs = {'format': 'PNG'}
+        if isinstance(dpi, tuple) and len(dpi) == 2 and all(isinstance(v, (int, float)) and v > 0 for v in dpi):
+            save_kwargs['dpi'] = dpi
+        if overwrite:
+            rgb.save(output_path, **save_kwargs)
+        else:
+            with output_path.open('xb') as stream:
+                rgb.save(stream, **save_kwargs)
+    return {'path': str(output_path), 'sha256': sha256(output_path), 'size': [w, h], 'mode': mode}

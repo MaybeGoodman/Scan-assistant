@@ -539,7 +539,8 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
                 image_format='svg', fmt='html', word_confirmed=False, font=None, output,
                 output_mode='original', chemistry_format='native',
                 paste_target='axmath', blank_latex='underline', reuse_from=None,
-                visual_review=False, renderer=None, dpi=200, reuse_render_from=None):
+                visual_review=False, renderer=None, dpi=200, reuse_render_from=None,
+                clean_fallback=False):
     from figure_drawing import normalize_image_format
     candidates = Path(candidates).resolve()
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
@@ -574,6 +575,7 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
                          'include_handwriting': include_handwriting, 'image_mode': image_mode,
                          'image_format': image_format,
                          'image_fallback': image_fallback,
+                         'clean_fallback': bool(clean_fallback),
                          'redraw_strategy': strategy_for(image_mode, redraw_strategy),
                          'disallow_handwriting_fallback': bool(disallow_handwriting_fallback),
                          'format': fmt, 'word_confirmed': word_confirmed is True, 'font': font,
@@ -621,6 +623,7 @@ def _run(run, state, candidates):
     ledger = generate(document, run.base, run.images(), mode=options['image_mode'], font_path=options['font'],
                       redraw_strategy=strategy,
                       image_fallback=options.get('image_fallback'),
+                      clean_fallback=options.get('clean_fallback', False),
                       disallow_handwriting_fallback=options.get('disallow_handwriting_fallback', False),
                       reuse_from=options.get('reuse_from'),
                       image_format=options.get('image_format', 'svg'),
@@ -844,6 +847,7 @@ def _retry(run, state, source):
                       previous=previous, font_path=state['options']['font'],
                       redraw_strategy=state['options'].get('redraw_strategy'),
                       image_fallback=state['options'].get('image_fallback'),
+                      clean_fallback=state['options'].get('clean_fallback', False),
                       disallow_handwriting_fallback=state['options'].get('disallow_handwriting_fallback', False),
                       image_format=state['options'].get('image_format', 'svg'),
                       preview_dir=run.preview_dir(state.get('task_version', 1)),
@@ -1095,6 +1099,8 @@ def main():
                    help='Deliverable redraw format: svg (default), png, or both')
     p.add_argument('--image-fallback', choices=FALLBACKS,
                    help='redraw only: keep the original crop for failed figures and photos (original)')
+    p.add_argument('--clean-fallback', action='store_true',
+                   help='Clean gray paper background and bleed-through on original fallback crops')
     p.add_argument('--disallow-handwriting-fallback', action='store_true',
                    help='Fallback to placeholder instead of original crop when source region contains handwriting')
     p.add_argument('--reuse-from', help='Previous state or figure ledger')
@@ -1157,6 +1163,7 @@ def main():
             state = run_command(args.candidates, args.run_id, source=args.source, scope=args.scope, preserve=args.preserve,
                                 include_handwriting=args.include_handwriting, image_mode=args.image_mode, redraw_strategy=args.redraw_strategy,
                                 image_format=args.image_format, image_fallback=args.image_fallback,
+                                clean_fallback=args.clean_fallback,
                                 disallow_handwriting_fallback=args.disallow_handwriting_fallback,
                                 fmt=args.format, word_confirmed=args.word_confirmed, font=args.font,
                                 output=args.output, output_mode=args.output_mode,
