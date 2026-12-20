@@ -27,9 +27,11 @@ from pathlib import Path
 import sys
 
 ORIENTATIONS = {'h': (0, False), 'h-flip': (0, True), 'v': (90, False), 'v-flip': (90, True)}
-EXTENDED = {'component', 'wire', 'junction', 'data_curve'}
+EXTENDED = {'component', 'wire', 'junction', 'data_curve', 'glass_tube'}
 ROUTES = {'direct', 'hv', 'vh', 'manual', 'curve'}
+GLASS_TUBE_ROUTES = {'direct', 'hv', 'vh', 'manual', 'arch'}
 WIRE_KEYS = {'id', 'kind', 'from', 'to', 'route', 'via', 'connection', 'stroke_width', 'dash', 'arrow'}
+GLASS_TUBE_KEYS = {'id', 'kind', 'from', 'to', 'route', 'via', 'connection', 'stroke_width', 'tube_width', 'rubber_joint'}
 COMPONENT_KEYS = {'id', 'kind', 'type', 'object_id', 'at', 'orientation', 'size', 'params'}
 DATA_CURVE_KEYS = {'id', 'kind', 'axes', 'object_id', 'points', 'stroke_width', 'dash', 'arrow', 'markers'}
 CIRCUIT_STROKE = 1.0       # wires and circuit symbols share one width; only the battery's short line is thicker
@@ -372,13 +374,43 @@ def c_test_tube(p, q):
     p.line('right', (8, -40), (8, 30))
     p.add('bottom', 'arc', center=[0, 30], rx=8, ry=8, start=0, end=180, stroke_width=1.5)
     level = liquid_level(q, 'test_tube.liquid')
+    liq_y = None
     if level is not None:
         if num(q.get('angle', 0), 'test_tube.angle') != 0:
             raise ValueError('倾斜试管的液面请用基础图元按原图绘制（液面应保持水平）')
-        y = 38 - 78 * level
-        half = 8 if y <= 30 else math.sqrt(max(0, 64 - (y - 30) ** 2))
-        p.line('liquid', (-half, y), (half, y))
-    p.terminals.update(top=(0, -40), bottom=(0, 38))
+        liq_y = 38 - 78 * level
+        half = 8 if liq_y <= 30 else math.sqrt(max(0, 64 - (liq_y - 30) ** 2))
+        p.line('liquid', (-half, liq_y), (half, liq_y), width=1.1)
+        if q.get('water_ticks'):
+            rows = max(2, int((30 - liq_y) // 8))
+            for idx_w in range(rows):
+                ty = liq_y + 5 + idx_w * ((30 - liq_y) / max(1, rows))
+                if ty >= 30:
+                    break
+                p.line(f'wtick{idx_w}', (-5.5, round(ty, 2)), (5.5, round(ty, 2)), width=0.65, dash=[3, 2])
+    if q.get('strip'):
+        # Diagonal litmus / cloth strip resting inside the tube (e.g. dry vs moist red cloth in Cl2 tests).
+        p.add('strip', 'polygon', points=[[-5, 29], [2, 8], [5.5, 9.5], [-1.5, 30.5]], fill='white', stroke_width=1.1)
+    top_y = -40
+    in_depth = q.get('in_depth', 'none')
+    out_depth = q.get('out_depth', 'none')
+    if in_depth not in {'none', 'deep', 'shallow'} or out_depth not in {'none', 'deep', 'shallow'}:
+        raise ValueError('test_tube.in_depth/out_depth 只能为 none/deep/shallow')
+    if q.get('stopper'):
+        p.add('stopper', 'polygon', points=[[-9, -46], [9, -46], [8, -37], [-8, -37]], fill='white', stroke_width=1.4)
+        p.line('stopper_hatch', (-8, -42), (8, -42), width=0.6, dash=[2, 2])
+        top_y = -46
+        if in_depth != 'none':
+            end_y = 26 if in_depth == 'deep' else -29
+            p.line('in_tube_l', (-4.2, -52), (-4.2, end_y), width=1.0)
+            p.line('in_tube_r', (-1.8, -52), (-1.8, end_y), width=1.0)
+            p.terminals['inlet'] = (-3.0, -52)
+        if out_depth != 'none':
+            end_y = 26 if out_depth == 'deep' else -29
+            p.line('out_tube_l', (1.8, -52), (1.8, end_y), width=1.0)
+            p.line('out_tube_r', (4.2, -52), (4.2, end_y), width=1.0)
+            p.terminals['outlet'] = (3.0, -52)
+    p.terminals.update(top=(0, top_y), bottom=(0, 38))
 
 
 def c_flask(p, q):
@@ -580,6 +612,315 @@ def c_asbestos_net(p, _):
     p.add('net', 'rect', at=[-35, -3], width=70, height=6, stroke_width=1.5)
     p.line('mesh', (-31, 0), (31, 0), width=.8, dash=[3, 2])
     p.terminals.update(top=(0, -3), bottom=(0, 3))
+
+
+# ---------------------------------------------------------------- chemistry apparatus library (v1.5.1)
+def _rot_pts(pts, deg):
+    r = math.radians(deg)
+    c, s = math.cos(r), math.sin(r)
+    return [[round(x * c - y * s, 4), round(x * s + y * c, 4)] for x, y in pts]
+
+
+def c_funnel(p, q):
+    stem_len = num(q.get('stem_length', 30), 'funnel.stem_length')
+    if not 10 <= stem_len <= 60:
+        raise ValueError('funnel.stem_length 应在 10–60 之间')
+    p.line('cone_l', (-20, -18), (-2.5, 4), width=1.5)
+    p.line('cone_r', (20, -18), (2.5, 4), width=1.5)
+    p.line('stem_l', (-2.5, 4), (-2.5, 4 + stem_len), width=1.3)
+    p.line('stem_r', (2.5, 4), (2.5, 4 + stem_len - 4), width=1.3)
+    p.line('stem_tip', (-2.5, 4 + stem_len), (2.5, 4 + stem_len - 4), width=1.2)
+    if q.get('filter_paper', True):
+        p.line('paper_l', (-16, -16), (-1.5, 2), width=0.9, dash=[3, 2])
+        p.line('paper_r', (16, -16), (1.5, 2), width=0.9, dash=[3, 2])
+    p.terminals.update(top=(0, -18), rim=(-18, -18), stem=(2.5, 4 + stem_len - 2))
+
+
+def c_separatory_funnel(p, q):
+    # Pear-shaped separatory funnel with optional stopper, two liquid layers, and stopcock.
+    p.line('neck_l', (-5, -42), (-5, -30), width=1.4)
+    p.line('neck_r', (5, -42), (5, -30), width=1.4)
+    p.line('rim', (-7, -42), (7, -42), width=1.4)
+    p.add('body_l', 'curve', points=[[-5, -30], [-20, -14], [-18, 6], [-2.5, 18]], stroke_width=1.5)
+    p.add('body_r', 'curve', points=[[5, -30], [20, -14], [18, 6], [2.5, 18]], stroke_width=1.5)
+    p.line('stem_l', (-2.5, 18), (-2.5, 42), width=1.3)
+    p.line('stem_r', (2.5, 18), (2.5, 42 - 3), width=1.3)
+    p.line('stem_tip', (-2.5, 42), (2.5, 39), width=1.2)
+    # Stopcock
+    stopcock = q.get('stopcock', 'closed')
+    if stopcock not in {'open', 'closed'}:
+        raise ValueError('separatory_funnel.stopcock 只能为 open 或 closed')
+    p.add('cock_body', 'polygon', points=[[-6, 22], [6, 22], [6, 27], [-6, 27]], fill='white', stroke_width=1.2)
+    if stopcock == 'closed':
+        p.line('cock_handle', (6, 24.5), (12, 24.5), width=2.0)
+    else:
+        p.line('cock_handle', (6, 24.5), (10, 19.5), width=2.0)
+    top_y = -42
+    if q.get('stopper', True):
+        p.add('stopper', 'polygon', points=[[-6, -49], [6, -49], [4.5, -41], [-4.5, -41]], fill='white', stroke_width=1.4)
+        top_y = -49
+    liq = liquid_level(q, 'separatory_funnel.liquid')
+    if liq is not None:
+        y = 14 - 38 * liq
+        half = max(3.5, 14.5 - abs(y + 6) * 0.45)
+        p.line('liquid', (-half, round(y, 2)), (half, round(y, 2)), width=1.1)
+    liq2 = q.get('liquid2')
+    if liq2 is not None:
+        v2 = num(liq2, 'separatory_funnel.liquid2')
+        if not 0 < v2 < 1:
+            raise ValueError('separatory_funnel.liquid2 应在 0–1 之间')
+        y2 = 14 - 38 * v2
+        half2 = max(3.5, 14.5 - abs(y2 + 6) * 0.45)
+        p.line('liquid2', (-half2, round(y2, 2)), (half2, round(y2, 2)), width=1.0, dash=[3, 2])
+    p.terminals.update(top=(0, top_y), neck=(0, -36), stem=(0, 41))
+
+
+def c_thistle_funnel(p, q):
+    stem_len = num(q.get('stem_length', 62), 'thistle_funnel.stem_length')
+    if not 30 <= stem_len <= 110:
+        raise ValueError('thistle_funnel.stem_length 应在 30–110 之间')
+    p.line('cup_l', (-13, -30), (-3, -10), width=1.4)
+    p.line('cup_r', (13, -30), (3, -10), width=1.4)
+    p.line('rim', (-13, -30), (13, -30), width=1.4)
+    p.line('stem_l', (-2.5, -10), (-2.5, -10 + stem_len), width=1.2)
+    p.line('stem_r', (2.5, -10), (2.5, -10 + stem_len), width=1.2)
+    p.terminals.update(top=(0, -30), stem=(0, -10 + stem_len))
+
+
+def c_distillation_flask(p, q):
+    side = q.get('side', 'right')
+    if side not in {'right', 'left'}:
+        raise ValueError('distillation_flask.side 只能为 right 或 left')
+    sgn = 1 if side == 'right' else -1
+    r, cy, neck = 26, 12, 7
+    y_join = cy - math.sqrt(r * r - neck * neck)
+    angle = math.degrees(math.atan2(y_join - cy, neck))
+    p.add('bulb', 'arc', center=[0, cy], rx=r, ry=r, start=angle, end=180 - angle, stroke_width=1.5)
+    p.line('neck_l', (-neck, -40), (-neck, y_join), width=1.5)
+    p.line('neck_r', (neck, -40), (neck, y_join), width=1.5)
+    # Side-arm branch tube sloping slightly downward (~15 deg)
+    bx0 = sgn * neck
+    by0 = -24
+    bx1 = sgn * 32
+    by1 = -18
+    p.line('branch_top', (bx0, by0 - 2.5), (bx1, by1 - 2.5), width=1.3)
+    p.line('branch_bot', (bx0, by0 + 2.5), (bx1, by1 + 2.5), width=1.3)
+    top_y = -40
+    if q.get('stopper'):
+        p.add('stopper', 'polygon', points=[[-8.5, -47], [8.5, -47], [7, -38], [-7, -38]], fill='white', stroke_width=1.4)
+        top_y = -47
+    level = liquid_level(q, 'distillation_flask.liquid')
+    if level is not None:
+        y = cy + r - 2 * r * level
+        half = math.sqrt(max(0, r * r - (y - cy) ** 2))
+        p.line('liquid', (-half, round(y, 2)), (half, round(y, 2)), width=1.1, dash=[4, 2])
+    p.terminals.update(top=(0, top_y), branch=(bx1, by1), bottom=(0, cy + r), bulb_center=(0, cy))
+
+
+def c_condenser(p, q):
+    """Straight or bulb condenser with optional water flow arrows (bottom_in | top_in | none)."""
+    length = num(q.get('length', 96), 'condenser.length')
+    if not 50 <= length <= 160:
+        raise ValueError('condenser.length 应在 50–160 之间')
+    angle = num(q.get('angle', 14), 'condenser.angle')
+    style = q.get('style', 'straight')
+    if style not in {'straight', 'bulb'}:
+        raise ValueError('condenser.style 只能为 straight 或 bulb')
+    water_flow = q.get('water_flow', 'bottom_in')
+    if water_flow not in {'bottom_in', 'top_in', 'none'}:
+        raise ValueError('condenser.water_flow 只能为 bottom_in、top_in 或 none')
+    hl = length / 2.0
+    jl = hl * 0.78  # outer jacket half-length
+    # Inner vapor tube
+    if style == 'straight':
+        p.line('inner_top', *_rot_pts([[-hl, -3], [hl, -3]], angle), width=1.1)
+        p.line('inner_bot', *_rot_pts([[-hl, 3], [hl, 3]], angle), width=1.1)
+    else:
+        for seg_i, sx in enumerate((-jl * 0.55, 0.0, jl * 0.55)):
+            p.circle(f'bulb{seg_i}', _rot_pts([[sx, 0]], angle)[0], 5.5, width=1.0)
+        p.line('inner_l_t', *_rot_pts([[-hl, -3], [-jl * 0.55 - 4.5, -3]], angle), width=1.1)
+        p.line('inner_l_b', *_rot_pts([[-hl, 3], [-jl * 0.55 - 4.5, 3]], angle), width=1.1)
+        p.line('inner_r_t', *_rot_pts([[jl * 0.55 + 4.5, -3], [hl, -3]], angle), width=1.1)
+        p.line('inner_r_b', *_rot_pts([[jl * 0.55 + 4.5, 3], [hl, 3]], angle), width=1.1)
+    # Outer water jacket (no rect so arbitrary rotation works!)
+    p.add('jacket', 'polygon', points=_rot_pts([[-jl, -9], [jl, -9], [jl, 9], [-jl, 9]], angle), stroke_width=1.4)
+    # Water nozzles: high (left-upper) and low (right-lower)
+    hi_x, lo_x = -jl + 10, jl - 10
+    p.line('nozzle_hi_l', *_rot_pts([[hi_x - 2.5, -9], [hi_x - 2.5, -18]], angle), width=1.2)
+    p.line('nozzle_hi_r', *_rot_pts([[hi_x + 2.5, -9], [hi_x + 2.5, -18]], angle), width=1.2)
+    p.line('nozzle_lo_l', *_rot_pts([[lo_x - 2.5, 9], [lo_x - 2.5, 18]], angle), width=1.2)
+    p.line('nozzle_lo_r', *_rot_pts([[lo_x + 2.5, 9], [lo_x + 2.5, 18]], angle), width=1.2)
+    if water_flow == 'bottom_in':
+        p.line('w_arrow_lo', *_rot_pts([[lo_x, 28], [lo_x, 19]], angle), width=1.1, arrow='end')
+        p.line('w_arrow_hi', *_rot_pts([[hi_x, -19], [hi_x, -28]], angle), width=1.1, arrow='end')
+    elif water_flow == 'top_in':
+        p.line('w_arrow_hi', *_rot_pts([[hi_x, -28], [hi_x, -19]], angle), width=1.1, arrow='end')
+        p.line('w_arrow_lo', *_rot_pts([[lo_x, 19], [lo_x, 28]], angle), width=1.1, arrow='end')
+    inlet = _rot_pts([[-hl, 0]], angle)[0]
+    outlet = _rot_pts([[hl, 0]], angle)[0]
+    water_hi = _rot_pts([[hi_x, -18]], angle)[0]
+    water_lo = _rot_pts([[lo_x, 18]], angle)[0]
+    p.terminals.update(inlet=tuple(inlet), outlet=tuple(outlet), water_high=tuple(water_hi), water_low=tuple(water_lo), clamp=(0, 0))
+
+
+def c_adapter(p, q):
+    """Curved distillation receiving adapter (牛角管)."""
+    angle = num(q.get('angle', 0), 'adapter.angle')
+    p.add('top', 'curve', points=_rot_pts([[-14, -10], [-2, -7], [6, 0], [8, 18]], angle), stroke_width=1.3)
+    p.add('bot', 'curve', points=_rot_pts([[-15, -4], [-4, -1], [2, 5], [3, 18]], angle), stroke_width=1.3)
+    p.terminals.update(inlet=tuple(_rot_pts([[-14.5, -7]], angle)[0]), outlet=tuple(_rot_pts([[5.5, 18]], angle)[0]))
+
+
+def c_conical_flask(p, q):
+    p.line('neck_l', (-7, -34), (-7, -18), width=1.5)
+    p.line('neck_r', (7, -34), (7, -18), width=1.5)
+    p.line('rim', (-9, -34), (9, -34), width=1.5)
+    p.line('body_l', (-7, -18), (-24, 24), width=1.5)
+    p.line('body_r', (7, -18), (24, 24), width=1.5)
+    p.add('bl', 'arc', center=[-19, 24], rx=5, ry=5, start=90, end=180, stroke_width=1.5)
+    p.add('br', 'arc', center=[19, 24], rx=5, ry=5, start=0, end=90, stroke_width=1.5)
+    p.line('base', (-19, 29), (19, 29), width=1.5)
+    top_y = -34
+    if q.get('stopper'):
+        p.add('stopper', 'polygon', points=[[-9, -40], [9, -40], [7.5, -31], [-7.5, -31]], fill='white', stroke_width=1.4)
+        p.line('in_l', (-4.2, -46), (-4.2, -26), width=1.0)
+        p.line('in_r', (-1.8, -46), (-1.8, -26), width=1.0)
+        p.line('out_l', (1.8, -46), (1.8, -26), width=1.0)
+        p.line('out_r', (4.2, -46), (4.2, -26), width=1.0)
+        p.terminals.update(inlet=(-3.0, -46), outlet=(3.0, -46))
+        top_y = -40
+    level = liquid_level(q, 'conical_flask.liquid')
+    if level is not None:
+        y = 29 - 47 * level
+        frac = max(0.0, min(1.0, (29 - y) / 47))
+        half = 24 - 17 * frac
+        p.line('liquid', (-half, round(y, 2)), (half, round(y, 2)), width=1.1, dash=[4, 2])
+    if q.get('drop'):
+        p.add('drop', 'polygon', points=[[0, -14], [-2.5, -8], [0, -5.5], [2.5, -8]], fill='black', stroke_width=0.6)
+    p.terminals.update(top=(0, top_y), bottom=(0, 29))
+
+
+def c_evaporating_dish(p, q):
+    p.add('bowl', 'arc', center=[0, -6], rx=26, ry=16, start=10, end=170, stroke_width=1.5)
+    p.line('rim_l', (-26, -3), (-29, -5), width=1.4)
+    p.line('rim_r', (26, -3), (29, -5), width=1.4)
+    level = liquid_level(q, 'evaporating_dish.liquid')
+    if level is not None:
+        y = 9 - 11 * level
+        ry_frac = max(0.0, min(0.99, (y + 6) / 16))
+        half = 26 * math.sqrt(max(0.0, 1 - ry_frac * ry_frac))
+        p.line('liquid', (-half, round(y, 2)), (half, round(y, 2)), width=1.1)
+    if q.get('steam', False):
+        for i, sx in enumerate((-11, 0, 11)):
+            p.add(f'steam{i}', 'curve', points=[[sx, -8], [sx - 3, -15], [sx + 3, -21], [sx, -28]], stroke_width=0.9)
+    p.terminals.update(top=(0, -6), bottom=(0, 10))
+
+
+def c_wash_bottle(p, q):
+    """Wide-mouth gas washing bottle with double-holed stopper and configurable in/out tube depth."""
+    p.line('neck_l', (-10, -34), (-10, -24), width=1.5)
+    p.line('neck_r', (10, -34), (10, -24), width=1.5)
+    p.add('sh_l', 'arc', center=[-10, -14], rx=10, ry=10, start=180, end=270, stroke_width=1.5)
+    p.add('sh_r', 'arc', center=[10, -14], rx=10, ry=10, start=270, end=360, stroke_width=1.5)
+    p.line('wall_l', (-20, -14), (-20, 26), width=1.5)
+    p.line('wall_r', (20, -14), (20, 26), width=1.5)
+    p.add('bl', 'arc', center=[-14, 26], rx=6, ry=6, start=90, end=180, stroke_width=1.5)
+    p.add('br', 'arc', center=[14, 26], rx=6, ry=6, start=0, end=90, stroke_width=1.5)
+    p.line('base', (-14, 32), (14, 32), width=1.5)
+    in_depth = q.get('in_depth', 'deep')
+    out_depth = q.get('out_depth', 'shallow')
+    if in_depth not in {'deep', 'shallow'} or out_depth not in {'deep', 'shallow'}:
+        raise ValueError('wash_bottle.in_depth/out_depth 只能为 deep 或 shallow')
+    level = liquid_level(q, 'wash_bottle.liquid')
+    liq_y = None
+    if level is not None:
+        liq_y = 32 - 46 * level
+        p.line('liquid', (-20, round(liq_y, 2)), (20, round(liq_y, 2)), width=1.2)
+        if q.get('water_ticks', True):
+            rows = max(2, int((30 - liq_y) // 7))
+            for r_idx in range(rows):
+                ty = liq_y + 5 + r_idx * ((28 - liq_y) / max(1, rows))
+                if ty >= 30:
+                    break
+                p.line(f'wtick{r_idx}', (-16, round(ty, 2)), (16, round(ty, 2)), width=0.65, dash=[4, 3])
+    if q.get('stopper', True):
+        p.add('stopper', 'polygon', points=[[-12, -41], [12, -41], [10, -31], [-10, -31]], fill='white', stroke_width=1.4)
+        p.line('stopper_hatch', (-10, -36), (10, -36), width=0.6, dash=[2, 2])
+    in_end_y = 26 if in_depth == 'deep' else -22
+    out_end_y = 26 if out_depth == 'deep' else -22
+    p.line('in_l', (-5.5, -47), (-5.5, in_end_y), width=1.1)
+    p.line('in_r', (-2.5, -47), (-2.5, in_end_y), width=1.1)
+    p.line('out_l', (2.5, -47), (2.5, out_end_y), width=1.1)
+    p.line('out_r', (5.5, -47), (5.5, out_end_y), width=1.1)
+    p.terminals.update(inlet=(-4.0, -47), outlet=(4.0, -47),
+                       liquid_top=(0, round(liq_y, 2) if liq_y is not None else 10), bottom=(0, 32))
+
+
+def c_combustion_tube(p, q):
+    length = num(q.get('length', 120), 'combustion_tube.length')
+    if not 60 <= length <= 220:
+        raise ValueError('combustion_tube.length 应在 60–220 之间')
+    hl = length / 2.0
+    p.line('top', (-hl, -8), (hl, -8), width=1.5)
+    p.line('bot', (-hl, 8), (hl, 8), width=1.5)
+    if q.get('solid'):
+        p.add('solid', 'polygon', points=[[-22, 8], [-12, -1], [0, -2], [12, 1], [22, 8]], fill='black', stroke_width=0.8)
+    if q.get('cotton'):
+        p.circle('cotton', (0, 0), 6.5, fill='white', width=1.1)
+        p.line('cotton_w1', (-4, -2), (3, -2), width=0.6, dash=[2, 2])
+        p.line('cotton_w2', (-3, 2), (4, 2), width=0.6, dash=[2, 2])
+    left_x, right_x = -hl, hl
+    if q.get('stoppers', True):
+        p.add('stop_l', 'polygon', points=[[-hl - 6, -9.5], [-hl + 3, -8], [-hl + 3, 8], [-hl - 6, 9.5]], fill='white', stroke_width=1.3)
+        p.add('stop_r', 'polygon', points=[[hl + 6, -9.5], [hl - 3, -8], [hl - 3, 8], [hl + 6, 9.5]], fill='white', stroke_width=1.3)
+        p.line('tip_l_t', (-hl - 12, -2), (-hl - 6, -2), width=1.1)
+        p.line('tip_l_b', (-hl - 12, 2), (-hl - 6, 2), width=1.1)
+        p.line('tip_r_t', (hl + 6, -2), (hl + 12, -2), width=1.1)
+        p.line('tip_r_b', (hl + 6, 2), (hl + 12, 2), width=1.1)
+        left_x, right_x = -hl - 12, hl + 12
+    p.terminals.update(left=(left_x, 0), right=(right_x, 0), center=(0, 0),
+                       clamp_left=(-hl * 0.72, 0), clamp_right=(hl * 0.72, 0))
+
+
+def c_glass_rod(p, q):
+    length = num(q.get('length', 96), 'glass_rod.length')
+    if not 30 <= length <= 220:
+        raise ValueError('glass_rod.length 应在 30–220 之间')
+    angle = num(q.get('angle', 0), 'glass_rod.angle')
+    hl = length / 2.0
+    p.line('left', *_rot_pts([[-1.8, -hl], [-1.8, hl]], angle), width=1.2)
+    p.line('right', *_rot_pts([[1.8, -hl], [1.8, hl]], angle), width=1.2)
+    p.line('cap_t', *_rot_pts([[-1.8, -hl], [1.8, -hl]], angle), width=1.2)
+    p.line('cap_b', *_rot_pts([[-1.8, hl], [1.8, hl]], angle), width=1.2)
+    top = _rot_pts([[0, -hl]], angle)[0]
+    bot = _rot_pts([[0, hl]], angle)[0]
+    p.terminals.update(top=tuple(top), bottom=tuple(bot), mid=(0, 0))
+
+
+def c_graduated_cylinder(p, q):
+    p.line('wall', (-16, -54), (-11, -50), (-11, 48), (11, 48), (11, -54), (-16, -54), width=1.4)
+    p.add('base', 'polygon', points=[[-16, 54], [16, 54], [11, 48], [-11, 48]], stroke_width=1.4)
+    ticks = q.get('ticks', 20)
+    if type(ticks) is not int or not 2 <= ticks <= 40:
+        raise ValueError('graduated_cylinder.ticks 应为 2–40 的整数')
+    for i in range(ticks):
+        yt = 42 - i * (82 / max(1, ticks - 1))
+        ln = 9 if i % 5 == 0 else 5
+        p.line(f't{i}', (-11, round(yt, 2)), (-11 + ln, round(yt, 2)), width=0.8)
+    level = liquid_level(q, 'graduated_cylinder.liquid')
+    if level is not None:
+        y = 48 - 96 * level
+        p.line('liquid', (-11, round(y, 2)), (11, round(y, 2)), width=1.1)
+    p.terminals.update(top=(0, -54), bottom=(0, 54))
+
+
+def c_dropper(p, q):
+    filled = q.get('filled_bulb', True)
+    p.circle('bulb', (0, -34), 6.5, fill='black' if filled else 'white', width=1.2)
+    p.add('collar', 'polygon', points=[[-3, -29], [3, -29], [3, -12], [-3, -12]],
+          fill='black' if filled else 'white', stroke_width=1.0)
+    p.line('tube', (-3, -12), (-3, 24), (0, 38), (3, 24), (3, -12), width=1.3)
+    p.terminals.update(top=(0, -40.5), tip=(0, 38))
 
 
 def _post(p, name, at, label=None, label_dy=12):
@@ -1053,7 +1394,7 @@ COMPONENTS = {
                                   'needle_range', 'unit', 'terminals', 'wired_terminals', 'range_placement',
                                   'inner_label_offset', 'scale_label_size'}, FIXED),
     'beaker': (c_beaker, {'liquid', 'spout', 'water_ticks', 'lid'}, UPRIGHT),
-    'test_tube': (c_test_tube, {'liquid', 'angle'}, UPRIGHT),
+    'test_tube': (c_test_tube, {'liquid', 'angle', 'stopper', 'in_depth', 'out_depth', 'strip', 'water_ticks'}, UPRIGHT),
     'flask': (c_flask, {'liquid', 'stopper'}, UPRIGHT),
     'alcohol_lamp': (c_alcohol_lamp, {'lit', 'liquid', 'inner_flame', 'base'}, UPRIGHT),
     'iron_stand': (c_iron_stand, {'clamp_y', 'clamp2_y', 'clamp_x', 'clamp2_x', 'ring_y', 'ring_rx', 'shelf_y', 'hanger',
@@ -1061,6 +1402,20 @@ COMPONENTS = {
     'thermometer': (c_thermometer, {'min', 'max', 'major', 'value', 'labels'}, UPRIGHT),
     'clinical_thermometer': (c_clinical_thermometer, {'min', 'max', 'major', 'minor', 'value', 'labels', 'unit'}, FIXED),
     'asbestos_net': (c_asbestos_net, set(), UPRIGHT),
+    # Chemistry apparatus library (v1.5.1)
+    'funnel': (c_funnel, {'filter_paper', 'stem_length'}, UPRIGHT),
+    'separatory_funnel': (c_separatory_funnel, {'liquid', 'liquid2', 'stopper', 'stopcock'}, UPRIGHT),
+    'thistle_funnel': (c_thistle_funnel, {'stem_length'}, UPRIGHT),
+    'distillation_flask': (c_distillation_flask, {'liquid', 'stopper', 'side'}, UPRIGHT),
+    'condenser': (c_condenser, {'style', 'angle', 'length', 'water_flow'}, UPRIGHT),
+    'adapter': (c_adapter, {'angle'}, UPRIGHT),
+    'conical_flask': (c_conical_flask, {'liquid', 'stopper', 'drop'}, UPRIGHT),
+    'evaporating_dish': (c_evaporating_dish, {'liquid', 'steam'}, UPRIGHT),
+    'wash_bottle': (c_wash_bottle, {'liquid', 'water_ticks', 'in_depth', 'out_depth', 'stopper'}, UPRIGHT),
+    'combustion_tube': (c_combustion_tube, {'length', 'solid', 'cotton', 'stoppers'}, UPRIGHT),
+    'glass_rod': (c_glass_rod, {'length', 'angle'}, UPRIGHT),
+    'graduated_cylinder': (c_graduated_cylinder, {'ticks', 'liquid'}, UPRIGHT),
+    'dropper': (c_dropper, {'filled_bulb'}, UPRIGHT),
     'axes': (c_axes, {'length', 'x_label', 'y_label', 'x_label_pos', 'y_label_pos', 'origin_label',
                       'x_ticks', 'y_ticks', 'x_range', 'y_range', 'x_major', 'y_major', 'x_minor', 'y_minor',
                       'plot_width', 'plot_height', 'grid'}, FIXED),
@@ -1902,6 +2257,98 @@ def _expand_template_instances(scene):
     return out
 
 
+def _offset_polyline(points, half_w):
+    """Compute left and right parallel offset polylines with mitered corners (clamped)."""
+    n = len(points)
+    if n < 2:
+        return points, points
+    seg_normals = []
+    for a, b in zip(points, points[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            seg_normals.append((0.0, 0.0))
+        else:
+            seg_normals.append((-dy / length, dx / length))
+    left_pts, right_pts = [], []
+    for i in range(n):
+        if i == 0:
+            nx, ny = seg_normals[0]
+            scale = 1.0
+        elif i == n - 1:
+            nx, ny = seg_normals[-1]
+            scale = 1.0
+        else:
+            n0, n1 = seg_normals[i - 1], seg_normals[i]
+            bx, by = n0[0] + n1[0], n0[1] + n1[1]
+            bl = math.hypot(bx, by)
+            if bl < 1e-6:
+                nx, ny, scale = n1[0], n1[1], 1.0
+            else:
+                nx, ny = bx / bl, by / bl
+                dot = nx * n1[0] + ny * n1[1]
+                scale = min(2.0, 1.0 / max(dot, 0.5))
+        ox, oy = nx * half_w * scale, ny * half_w * scale
+        px, py = points[i]
+        left_pts.append([round(px + ox, 4), round(py + oy, 4)])
+        right_pts.append([round(px - ox, 4), round(py - oy, 4)])
+    return left_pts, right_pts
+
+
+def expand_glass_tube(element, end_fn):
+    tid = element.get('id')
+    unknown = set(element) - GLASS_TUBE_KEYS
+    if unknown:
+        raise ValueError(f'玻璃导管 {tid} 含不支持的字段 {sorted(unknown)}')
+    (start, a), (stop, b) = end_fn(element.get('from'), tid), end_fn(element.get('to'), tid)
+    route = element.get('route', 'arch')
+    if route not in GLASS_TUBE_ROUTES:
+        raise ValueError(f'玻璃导管 {tid} 的 route 只能为 {sorted(GLASS_TUBE_ROUTES)}')
+    via = [pt(v, f'玻璃导管 {tid} 的 via') for v in element.get('via', [])]
+    if route == 'arch':
+        # Default bridge rising above the higher endpoint to connect gas bottles/tubes cleanly.
+        top_y = min(start[1], stop[1]) - 18
+        centerline = [start, [start[0], top_y], [stop[0], top_y], stop] if not via else [start, *via, stop]
+    else:
+        centerline = wire_points(start, stop, 'direct' if route == 'manual' else route, via)
+    connection = element.get('connection')
+    if connection is None:
+        if a is None or b is None:
+            raise ValueError(f'玻璃导管 {tid} 有一端不是带 object_id 的组件端子，必须写 connection')
+        if a == b:
+            raise ValueError(f'玻璃导管 {tid} 两端属于同一对象 {a}，请检查端点')
+        connection = [a, b]
+    tw = num(element.get('tube_width', 3.2), f'玻璃导管 {tid} 的 tube_width')
+    if not 1.5 <= tw <= 8:
+        raise ValueError('glass_tube.tube_width 应在 1.5–8 之间')
+    sw = num(element.get('stroke_width', 1.1), f'玻璃导管 {tid} 的 stroke_width')
+    wa, wb = _offset_polyline(centerline, tw / 2.0)
+    out = [
+        {'id': f'{tid}/wall_a', 'kind': 'line' if len(wa) == 2 else 'polyline', 'points': wa,
+         'connection': connection, 'stroke_width': sw},
+        {'id': f'{tid}/wall_b', 'kind': 'line' if len(wb) == 2 else 'polyline', 'points': wb,
+         'stroke_width': sw},
+    ]
+    if element.get('rubber_joint'):
+        # Draw a short rubber-tubing sleeve on the longest horizontal segment (if any).
+        horiz = [(p, q) for p, q in zip(centerline, centerline[1:]) if abs(p[1] - q[1]) < 1e-6 and abs(p[0] - q[0]) >= 14]
+        if horiz:
+            p0, p1 = max(horiz, key=lambda seg: abs(seg[1][0] - seg[0][0]))
+            mx, my = (p0[0] + p1[0]) / 2.0, p0[1]
+            jh = tw / 2.0 + 1.2
+            jw = min(14.0, abs(p1[0] - p0[0]) * 0.45)
+            out.append({'id': f'{tid}/joint', 'kind': 'polygon',
+                        'points': [[round(mx - jw / 2, 4), round(my - jh, 4)],
+                                   [round(mx + jw / 2, 4), round(my - jh, 4)],
+                                   [round(mx + jw / 2, 4), round(my + jh, 4)],
+                                   [round(mx - jw / 2, 4), round(my + jh, 4)]],
+                        'fill': 'white', 'stroke_width': 1.1})
+            out.append({'id': f'{tid}/joint_mid', 'kind': 'line',
+                        'points': [[round(mx - jw / 2, 4), round(my, 4)], [round(mx + jw / 2, 4), round(my, 4)]],
+                        'stroke_width': 0.8, 'dash': [2, 2]})
+    return out
+
+
 def expand_scene(scene, *, understanding=None, font_path=None):
     """Return a new scene containing only figure_drawing primitives; the input is not modified."""
     if not isinstance(scene, dict) or not isinstance(scene.get('elements'), list):
@@ -2015,6 +2462,9 @@ def expand_scene(scene, *, understanding=None, font_path=None):
                     if element.get('object_id'):
                         dot['object_id'] = element['object_id']
                     result.append(dot)
+            continue
+        if element.get('kind') == 'glass_tube':
+            result.extend(expand_glass_tube(element, end))
             continue
         if element.get('kind') != 'wire':
             result.append(element)
@@ -2193,6 +2643,79 @@ def preview(scene_path, output_dir, *, understanding_path=None, font_path=None, 
     return out
 
 
+def preflight(candidates_path, output_dir, *, font_path=None, image_format='svg'):
+    """Batch-validate all figures (and subfigures) in candidates.json without consuming pipeline retries."""
+    from figure_drawing import check_black_white, check_print_readability, render, validate_scene
+    cand_path = Path(candidates_path).resolve()
+    base = cand_path.parent
+    data = json.loads(cand_path.read_text(encoding='utf-8'))
+    task = data.get('figure_task') or {}
+    figs = task.get('figures') or []
+    out_dir = Path(output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    ok_all = True
+    for fig in figs:
+        fid = fig.get('figure_id', '?')
+        entry = deepcopy(fig)
+        if 'figure_file' in entry:
+            fpath = (base / entry.pop('figure_file')).resolve()
+            if not fpath.is_file():
+                results.append({'figure_id': fid, 'ok': False, 'errors': [f'找不到 figure_file：{fpath}']})
+                ok_all = False
+                continue
+            entry.update(json.loads(fpath.read_text(encoding='utf-8')))
+        targets = [(f'{fid}:{s["subfigure_id"]}', s) for s in entry['subfigures']] if entry.get('subfigures') else [(fid, entry)]
+        for label, item in targets:
+            row = {'id': label, 'figure_type': item.get('figure_type'), 'ok': True, 'errors': [], 'warnings': []}
+            if item.get('redrawable') is False or item.get('critical_uncertainty') is True:
+                row['status'] = 'fallback_declared'
+                results.append(row)
+                continue
+            drawing = item.get('drawing') or {}
+            if 'scene' not in drawing:
+                if 'generated_png' in drawing:
+                    gpath = base / drawing['generated_png']
+                    try:
+                        check_black_white(gpath)
+                        row['status'] = 'generative_ready'
+                    except Exception as exc:
+                        row.update(ok=False, errors=[str(exc)])
+                        ok_all = False
+                else:
+                    row.update(ok=False, errors=['缺少 drawing.scene'])
+                    ok_all = False
+                results.append(row)
+                continue
+            try:
+                safe_name = label.replace(':', '-')
+                expanded = expand_scene(drawing['scene'], understanding=item.get('understanding'), font_path=font_path)
+                validate_scene(expanded, item.get('understanding'))
+                rd = check_print_readability(drawing['scene'], font_path=font_path)
+                if not rd['ok']:
+                    row['warnings'].extend(rd['issues'])
+                svg = out_dir / f'{safe_name}.svg' if image_format in {'svg', 'both'} else None
+                png = out_dir / f'{safe_name}.png' if image_format in {'png', 'both'} else None
+                for p in (svg, png):
+                    if p and p.exists():
+                        p.unlink()
+                meta = render(drawing['scene'], svg_path=svg, png_path=png,
+                              understanding=item.get('understanding'), font_path=font_path)
+                if meta.get('font_fallback'):
+                    row['warnings'].append('font_fallback: 标注未使用衬线字体')
+                if png:
+                    check_black_white(png)
+                    row['preview'] = str(png)
+                elif svg:
+                    row['svg'] = str(svg)
+                row['status'] = 'ready'
+            except Exception as exc:
+                row.update(ok=False, errors=[str(exc)])
+                ok_all = False
+            results.append(row)
+    return {'ok': ok_all, 'count': len(results), 'results': results}
+
+
 def main():
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
@@ -2204,12 +2727,29 @@ def main():
     p.add_argument('--output-dir', required=True)
     p.add_argument('--font')
     p.add_argument('--image-format', choices=('svg', 'png', 'both'), default='svg')
+    p = sub.add_parser('preflight', help='Batch-validate all figures in candidates.json without consuming retries')
+    p.add_argument('candidates', help='candidates.json containing figure_task')
+    p.add_argument('--output-dir', required=True)
+    p.add_argument('--font')
+    p.add_argument('--image-format', choices=('svg', 'png', 'both'), default='png')
+    p = sub.add_parser('clean-image', help='Remove paper gray background / bleed-through or normalize generated line art')
+    p.add_argument('source')
+    p.add_argument('output')
+    p.add_argument('--mode', choices=('fallback', 'generated'), default='fallback')
+    p.add_argument('--overwrite', action='store_true')
     sub.add_parser('list', help='List component types and their params')
     args = parser.parse_args()
     try:
         if args.command == 'list':
             result = {name: {'params': sorted(params), 'orientations': sorted(turns)}
                       for name, (_, params, turns) in COMPONENTS.items()}
+        elif args.command == 'preflight':
+            result = preflight(args.candidates, args.output_dir, font_path=args.font, image_format=args.image_format)
+        elif args.command == 'clean-image':
+            from figure_drawing import check_black_white, clean_scan_image
+            result = clean_scan_image(args.source, args.output, mode=args.mode, overwrite=args.overwrite)
+            if args.mode == 'generated':
+                check_black_white(args.output)
         else:
             result = preview(args.scene, args.output_dir, understanding_path=args.understanding,
                              font_path=args.font, image_format=args.image_format)

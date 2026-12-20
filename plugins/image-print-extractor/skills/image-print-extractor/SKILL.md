@@ -66,7 +66,7 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 4. 遇到表格或图形，按 [富内容输出](references/rich-output.md) 生成真实表格并记录图形区域和正文关联（图题、图注保留在原位置）。用户明确要求“仅重绘插图”时，只确认仍有实质歧义的范围，按 [图片重绘](references/figure-redraw.md) 默认交付自包含纯矢量 SVG（`--image-format svg`，仅显式要求位图/双格式时传 `png` 或 `both`，流水线传 `--format images`），不强制生成 Word 或重复询问是否重绘。文件导出（HTML／Word／纯图）优先使用流水线一次完成筛选、图片处理与导出：
 
    ```text
-   python -X utf8 <skill-dir>/scripts/pipeline.py run candidates.json --source <原始附件> --run-id r1 --scope <main|all-printed|all-text> [--preserve <类别>] [--include-handwriting] --image-mode <ignore|preserve|redraw> [--image-format <svg|png|both>] [--image-fallback original] [--disallow-handwriting-fallback] [--reuse-from <前次台账>] --format <html|docx|images> [--word-confirmed] [--renderer <word|libreoffice>] [--reuse-render-from <前次页级台账>] [--output-mode <original|student>] [--chemistry-format <native|source>] [--paste-target <axmath|markdown>] [--blank-latex <underline|escaped>] --output <输出目录或 .docx>
+   python -X utf8 <skill-dir>/scripts/pipeline.py run candidates.json --source <原始附件> --run-id r1 --scope <main|all-printed|all-text> [--preserve <类别>] [--include-handwriting] --image-mode <ignore|preserve|redraw> [--image-format <svg|png|both>] [--image-fallback original] [--clean-fallback] [--disallow-handwriting-fallback] [--reuse-from <前次台账>] --format <html|docx|images> [--word-confirmed] [--renderer <word|libreoffice>] [--reuse-render-from <前次页级台账>] [--output-mode <original|student>] [--chemistry-format <native|source>] [--paste-target <axmath|markdown>] [--blank-latex <underline|escaped>] --output <输出目录或 .docx>
    ```
 
    每次命令结束只看输出 JSON 的 `status`、`delivery` 和 `next_action`：
@@ -80,7 +80,7 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 
    `--source` 为原始 PDF 或图片（超过 5 页须经 `pdf_batches.py` 分批合并）；`--scope`／`--preserve`／`--include-handwriting`、`--image-mode`、`--image-fallback`（仅选项 D 时传 `original`）和 `--word-confirmed` 必须如实来自当前聊天中的用户选择。无插图任务时可省略 `--image-mode`。
 
-   长任务控制上下文：每批 `commit` 后只看 `status` 输出，不重开已提交批次；重绘时每张图的理解与绘图写入单独 `figure_file`（见 [图片重绘](references/figure-redraw.md)），优先使用 `figure_components.py` 组件库；会话恢复或不确定进度时先运行 `pipeline.py resume <工作目录>`（一次列出流水线、PDF 批次和同类题台账），按 `next_action`／`handoff_summary` 继续。Word 首次验收看全部页，修订后只加载台账列出的整页 PNG。完整度量留在 `<run_id>-work/metrics.json`。
+   长任务控制上下文：每批 `commit` 后只看 `status` 输出，不重开已提交批次；重绘时每张图的理解与绘图写入单独 `figure_file`（见 [图片重绘](references/figure-redraw.md)），优先使用 `figure_components.py` 组件库（含化学实验器材与 `glass_tube` 双线导管原语），进流水线前可用 `figure_components.py preflight` 批量预检、`clean-image` 清底或规范化生成图；会话恢复或不确定进度时先运行 `pipeline.py resume <工作目录>`（一次列出流水线、PDF 批次和同类题台账），按 `next_action`／`handoff_summary` 继续。Word 首次验收看全部页，修订后只加载台账列出的整页 PNG。完整度量留在 `<run_id>-work/metrics.json`。
 
 5. 逐区域对照原图复核：检查过滤是否误删正文、条件、图内标记或印刷答案，以及漏字、顺序、印刷/手写混淆、公式与化学规范、表格合并和空白。文件模式先看筛选报告和导出复核记录，核对每处 `〔〕` 都在补写清单中有对应条目，无法推断处保留 `XXX`。
 6. 图片按开始前确定的 `image_mode` 依 [图片重绘](references/figure-redraw.md) 执行；仅当预扫描未发现、正式处理中才发现有效插图时，输出文字后补问一次相同的四选项（已授权则不问）；预扫描发现但正式处理确认均无效时不再询问。每图最多两次生成，失败不得影响已完成文字与独立的格式选择。
