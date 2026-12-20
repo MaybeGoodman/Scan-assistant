@@ -1224,6 +1224,24 @@ def compose_group_tiles(tiles, output_png=None, *, output_svg=None, preview_png=
         if cols < 1:
             raise ValueError('layout.cols 必须为正整数')
     rows = math.ceil(n / cols)
+    if mode in {'horizontal', 'grid'}:
+        for r in range(rows):
+            row_tiles = loaded[r * cols:min(n, (r + 1) * cols)]
+            vec_heights = [t['sh'] for t in row_tiles if t['sub_root'] is not None]
+            if not vec_heights:
+                continue
+            vec_heights.sort()
+            target_h = vec_heights[len(vec_heights) // 2]
+            for t in row_tiles:
+                if t['sub_root'] is not None or t['sh'] <= 0:
+                    continue
+                if 0.85 * target_h <= t['sh'] <= 1.15 * target_h:
+                    continue
+                scale_f = target_h / t['sh']
+                if t['sw'] * scale_f > target_h * 2.5:
+                    scale_f = (target_h * 2.5) / t['sw']
+                t['sw'] = round(t['sw'] * scale_f, 4)
+                t['sh'] = round(t['sh'] * scale_f, 4)
     col_w, row_h = [0.0] * cols, [0.0] * rows
     for idx, t in enumerate(loaded):
         r, c = divmod(idx, cols)
@@ -1236,16 +1254,17 @@ def compose_group_tiles(tiles, output_png=None, *, output_svg=None, preview_png=
     y_cursor = padding
     for r in range(rows):
         x_cursor = padding
+        row_content_h = row_h[r] - caption_h
         for c in range(cols):
             idx = r * cols + c
             if idx >= n:
                 break
             t = loaded[idx]
             tx = round(x_cursor + (col_w[c] - t['sw']) / 2, 2)
-            ty = round(y_cursor + (caption_h if caption_pos == 'top' else 0) + (row_h[r] - caption_h - t['sh']) / 2, 2)
+            ty = round(y_cursor + (caption_h if caption_pos == 'top' else 0) + (row_content_h - t['sh']) / 2, 2)
             regions_svg[t['subfigure_id']] = [tx, ty, round(t['sw'], 2), round(t['sh'], 2)]
             if caption_h and t.get('label'):
-                cy = (ty - 10 / unit) if caption_pos == 'top' else (ty + t['sh'] + 28 / unit)
+                cy = (y_cursor + caption_h - 10 / unit) if caption_pos == 'top' else (y_cursor + row_content_h + 28 / unit)
                 captions.append((t, round(tx + t['sw'] / 2, 2), round(cy, 2)))
             x_cursor += col_w[c] + gap
         y_cursor += row_h[r] + gap
