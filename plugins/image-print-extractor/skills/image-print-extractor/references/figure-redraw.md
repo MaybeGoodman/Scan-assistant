@@ -178,14 +178,14 @@ Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确�
 ### 图组／子图两级处理、混合路由与跨宿主降级
 
 - **图组**（`figure`）仍是文档插入、排序与交付单位；**子图/分区**（`subfigures` 数组，每项含组内唯一 `subfigure_id`、`label`、`figure_type`、`source_bbox`、`understanding`、`drawing`）是事实理解、路由、复核、重试（每分区最多 2 次，已通过分区不重生成）与局部返修的最小单位。旧版单图输入（无 `subfigures`）保持完全兼容。
-- **分区路由**：技术类子图（电路、仪表、坐标、几何、装置、结构、运动/受力等）必须走结构化 `scene`；仅 `illustration` 或标记 `allow_generative:true` 的教学现象照片可接入宿主图像生成能力（`generated_png`），不得为图省事把含技术子图的整个图组送入生成式模型。
+- **分区路由**：技术类子图（电路、仪表、坐标、几何、装置、结构、运动/受力等）必须走结构化 `scene`；仅 `illustration` 或标记 `allow_generative:true` 的教学现象照片可接入宿主图像生成能力（`generated_png`），不得为图省事把含技术子图的整个图组送入生成式模型。任务同时包含需要 `allow_generative:true` + `generated_png` 重绘的插画/照片与纯矢量技术图时，应传入 `--image-format both`，使纯矢量技术图继续以真矢量 `asvg:svgBlip` 嵌入 Word，而含插画子图的图组以经 `clean-image --mode generated` 规范化的 300 DPI 纯白底黑线合成 PNG 嵌入。
 - **跨宿主降级**：不绑定特定 AI 平台或在线生图服务。宿主无图像生成工具时，可将可结构化表达的插画降为 `scene` 示意，或在 `drawing` 中显式写 `{"tool_unavailable":true}` 按策略降级为占位或授权原图，不阻断文字、表格、公式及其他插图。
 - **依赖与回退**：
   - 独立子图失败只回退该分区（图组内生成清晰黑白占位或授权原图裁剪），保留已通过子图并合成完整图组。
   - 共享 `dependency_group` 的子图任一失败时同组一起回退；标记 `strong_dependency:true` 或图组 `group_dependency:"strong"` 时任一失败则整组回退。
   - 关键不确定（`critical_uncertainty:true`）或 `redrawable:false` 直接进入回退，不强制消耗生成次数。
   - 传入 `--disallow-handwriting-fallback`（或图/子图标 `disallow_handwriting_fallback:true`）且原区域含手写（`has_handwriting:true`）时，除非明确标记 `allow_handwriting_original_exception:true`，失败回退改用占位而不嵌入带手写原图。
-- **合成与双层复核**：全部子图通过后按 `layout`（`horizontal`/`vertical`/`grid`、`cols`、`gap`、`padding`、`caption_position`）合成图组 PNG（全结构化无回退时同步合成合规 SVG；混合图组以完整 PNG 为正式产物并在台账保留 `subfigure_svgs`），再经图组级复核确认全局对应后交付。
+- **合成与双层复核**：全部子图通过后按 `layout`（`horizontal`/`vertical`/`grid`、`cols`、`gap`、`padding`、`caption_position`）合成图组 PNG（全结构化无回退时同步合成合规 SVG；混合图组以完整 PNG 为正式产物并在台账保留 `subfigure_svgs`），再经图组级复核确认全局对应后交付。`compose_group_tiles` 统一将同行子图的顶部或底部图注对齐至同一行基线，并在 `horizontal`/`grid` 混合行中将位图子图按同行矢量子图高度等比适配（避免低 DPI 原图缩水）。图组级及 Word 页级复核必须打回未清洗的灰底扫描裁剪、明显比例失衡或图注高低错位。
 
 ### 实物器材组件与三项专项校验
 

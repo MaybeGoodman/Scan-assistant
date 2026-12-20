@@ -1,5 +1,11 @@
 # 更新记录
 
+## 1.5.1
+
+- 化学实验装置组件库、`glass_tube` 双壁导管、`allow_generative` 受控生图与 `--clean-fallback` / `clean-image` 灰底清洗（含 PR #22 能力）。
+- 修复图组合成 `compose_group_tiles` 的两处排版缺陷：同行不同高度子图的顶部/底部图注统一对齐至行基线；混合图组（含原图回退或生成位图子图）在 `horizontal`/`grid` 行中按同行矢量子图高度等比适配（超宽全景图限制最大宽为 `2.5 × target_h`），避免低 DPI 原图缩水。
+- 完善 `references/figure-redraw.md` 混合插画图组的 `--image-format both` 路由与图组/Word 排版复核规范；新增 `tests/test_group_layout_v1_5_1.py` 回归测试。
+
 ## 1.5.0
 
 - 统一开始确认和漏检补问的四选项，保留旧编号与回答。新增按题意生成、保真重绘和省略插图等表达。
