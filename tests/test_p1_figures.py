@@ -149,6 +149,37 @@ class FigureImprovements(unittest.TestCase):
         self.f['drawing']['overlay']['background_sha256'] = 'changed'
         self.assertIn('changed', self.run_fig('drift')['records'][0]['reason'])
 
+    def test_snap_and_label_relocation(self):
+        self.hybrid()
+        layer = self.f['drawing']['overlay']
+        layer.pop('anchors')
+        layer['snap'] = [dict(id='a', radius=10)]
+        scene = layer['scene']
+        scene['elements'][0]['points'][0][0] = 234
+        scene['structure']['labels'] = [dict(id='F', target='arrow', text='F')]
+        scene['elements'].append(dict(kind='label', id='force', label_id='F', object_id='arrow',
+                                      at=[230,150], size=20, text='F'))
+        layer['label_positions'] = {'force': [[300,120]]}
+        record = self.run_fig()['records'][0]
+        self.assertEqual(record['state'], 'awaiting_validation', record.get('reason'))
+        resolved = record['attempts'][0]['registration']
+        self.assertAlmostEqual(resolved['anchors'][0][0], 230, delta=1)
+        self.assertEqual(resolved['labels']['force'], [300,120])
+        layer['label_positions']['force'] = []
+        failed = self.run_fig('blocked')['records'][0]
+        self.assertEqual(failed['state'], 'needs_retry')
+        self.assertIn('No clear label', failed['reason'])
+
+    def test_missing_ink_fails_locally(self):
+        self.hybrid()
+        layer = self.f['drawing']['overlay']
+        layer.pop('anchors')
+        layer['snap'] = [dict(id='a', radius=5)]
+        layer['scene']['elements'][0]['points'][0][0] = 270
+        record = self.run_fig()['records'][0]
+        self.assertEqual(record['state'], 'needs_retry')
+        self.assertIn('No registration ink', record['reason'])
+
     def test_auto_format_by_figure(self):
         self.doc = document(self.root, count=2)
         self.f = self.doc['figure_task']['figures'][1]

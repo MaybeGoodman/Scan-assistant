@@ -67,7 +67,7 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 
    开始前按需用 `doctor.py --workflow docx --pdf` 诊断；仅提取文字选 text。用户重复已确认 Word 时可传 `confirmation.py parse --confirmed-word yes`。不为已明确的重绘方式、PNG 或 SVG 再次提问。
 
-   对串联电路先用 series 简写，同题器材优先共享 scene_templates；复杂教学插图需要精确标注时，优先让宿主生成无字主体，再按锚点叠加程序图层。涉及这些操作或分组复核时按需读取[模板、分层绘制与复核](references/figure-p1.md)。不要在单次任务中反复加载完整规范。
+   电路按适用范围选 series、parallel 或 physical 简写，定量曲线用 axes 和 plots 并独立核对关键点，同题器材优先共享 scene_templates；复杂教学插图需要精确标注时，优先让宿主生成无字主体，再按锚点叠加程序图层，可限定箭头吸附范围和文字候选位置。涉及这些操作或分组复核时按需读取[模板、分层绘制与复核](references/figure-p1.md)。不要在单次任务中反复加载完整规范。
 
    在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。逐项执行 `host_image_jobs`，查看原图并实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。
 
