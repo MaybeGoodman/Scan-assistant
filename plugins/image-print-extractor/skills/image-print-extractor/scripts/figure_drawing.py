@@ -35,6 +35,30 @@ PROFILE_FOCUS = {
 }
 
 
+def allows_generative(item):
+    kind = item.get('figure_type')
+    if kind == 'illustration':
+        return True
+    if item.get('allow_generative') is not True:
+        return False
+    facts = item.get('understanding') or {}
+    if any(facts.get(k) for k in ('data_space', 'terminal_connections', 'state_checks', 'geometry', 'curves')):
+        return False
+    return kind in {'photo', 'apparatus', 'motion', 'structure', 'biology'}
+
+
+def resolve_format(figures, requested='auto'):
+    """Resolve before rendering. Persist only concrete formats in ledgers."""
+    if requested != 'auto':
+        return normalize_image_format(requested)
+    items = [i for f in figures if f.get('relation') in ('main', 'supporting')
+             for i in (f.get('subfigures') or [f])]
+    host = [allows_generative(i) and 'scene' not in (i.get('drawing') or {})
+            and not (i.get('drawing') or {}).get('tool_unavailable')
+            and i.get('redrawable') is not False and not i.get('critical_uncertainty') for i in items]
+    return ('png' if all(host) else 'both') if any(host) else 'svg'
+
+
 def drawing_profile(item, strategy, image_format):
     kind = item['figure_type']
     method = 'scene'
@@ -44,13 +68,14 @@ def drawing_profile(item, strategy, image_format):
         method = 'group'
     elif kind == 'photo' and not (item.get('simple_schematic') or item.get('allow_generative')):
         method = 'fallback'
-    elif kind == 'illustration' or (kind in {'photo', 'apparatus'} and item.get('allow_generative') is True):
+    elif allows_generative(item):
         method = ('component_scene' if kind == 'apparatus' else 'scene') if image_format == 'svg' else 'scene_or_generated_png'
     elif kind in {'apparatus', 'circuit', 'structure', 'force'}:
         method = 'component_scene'
     elif kind not in PROFILE_FOCUS:
         method = 'review'
     return {'strategy': strategy, 'method': method,
+            'preferred': 'host_image_generation' if method == 'scene_or_generated_png' else method,
             'focus': PROFILE_FOCUS.get(kind, '先确认图种和关键事实'),
             'layout': 'match_source' if strategy == 'faithful' else 'preserve_problem_facts'}
 

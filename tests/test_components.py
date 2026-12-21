@@ -243,6 +243,10 @@ class ComponentTests(unittest.TestCase):
         value, source = circuit()
         figure = doc['figure_task']['figures'][0]
         figure.update(figure_type='circuit', understanding=source, drawing={'scene': value})
+        # Strict print checks must reject the original label between the two circles.
+        rejected = generate(doc, self.root, self.root / 'crowded', mode='redraw')
+        self.assertEqual(rejected['records'][0]['state'], 'needs_retry')
+        next(e for e in value['elements'] if e['id'] == 'l1')['at'] = [110, 142]
         ledger = generate(doc, self.root, self.root / 'images', mode='redraw')
         self.assertEqual(ledger['records'][0]['state'], 'awaiting_validation', ledger['records'][0].get('reason'))
 

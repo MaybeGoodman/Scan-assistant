@@ -335,8 +335,8 @@ class FigureFlowTests(unittest.TestCase):
         image=Image.new('RGB',(800,600),'white');ImageDraw.Draw(image).ellipse((200,100,600,500),outline='black',width=4)
         image.save(self.root/'generated.png')
         f=self.doc['figure_task']['figures'][0];f.update(figure_type='illustration',drawing={'generated_png':'generated.png'})
-        # In svg default mode, generative PNG without structured scene goes straight to fallback.
-        ledger_svg=self.generated()
+        # In explicit svg mode, generative PNG without structured scene goes straight to fallback.
+        ledger_svg=self.generated(image_format='svg')
         self.assertEqual(ledger_svg['records'][0]['state'],'failed')
         # In explicit png mode, generative B/W PNG is accepted.
         ledger=self.generated(image_format='png');result,_=complete(ledger,reviews(ledger),self.root)

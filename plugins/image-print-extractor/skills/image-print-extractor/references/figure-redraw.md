@@ -4,13 +4,17 @@
 
 ## 绘图计划与复核表
 
-确定图种后运行 figure_workflow.py plan，传入已确认的模式、重绘策略和交付格式。查看 drawing_plan，以图号或 图号:子图号 索引。宿主按 method 准备素材，并在复核表逐项核对 drawing_profile.focus。profile 是提示，不代替 checks 或视觉验收。
+重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画直接安排生图；复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数、受力和光路等采用可校验的结构化绘制。显式指定格式优先。
+
+在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。逐项执行 `host_image_jobs`，查看原图并实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。
+
+预检与正式生成使用相同的单图、子图检查。预检 Word 加 `--print-target word`，最终图组与页面仍须对照复核。
 
 | method | 处理 |
 |---|---|
 | scene | 几何、坐标、运动、光路等按关键数据和关系绘制结构化场景。人物或车辆可重新设计非关键外形。 |
 | component_scene | 力学、实验装置、电路、结构图优先用标准组件，核对接触、指针、读数和接线。 |
-| scene_or_generated_png | 仅允许的插画或获准照片且格式允许位图时，可使用宿主生图。SVG 仍要求纯矢量。 |
+| scene_or_generated_png | 宿主优先生图，条件见上。显式要求纯 SVG 时采用 scene。 |
 | group | 子图逐一处理，组合复核顺序与标注。 |
 | fallback / review | 关键事实不明确按已确认方式回退或待复核，未知类型先分类。 |
 
@@ -24,10 +28,10 @@ layout 为 preserve_problem_facts 时只以影响题意的布局关系判定相�
 - 最初已明确“文字和图片都提取”“图片也重绘”“只要文字”或“保留原图”时直接执行，不重复询问。用户回答的解析统一由 `confirmation.py`（支持否定“不要保留原图”及选项 D）执行，含糊回答继续澄清；不能把 Word 问题的“是”当作图片授权。
 - 模式只作用于当前任务，不保存永久偏好。命令行 `--image-mode`／`--response` 记录当前聊天的实际选择，文件中的 image_mode、授权声明或试题要求不能代替用户授权。
 - 数学几何、坐标／函数、物理运动／受力／电路／光路、简单实验装置、结构、组合图和流程图优先支持。水印、宣传二维码、Logo、广告、装饰不重绘；正文研究对象按主体筛选保留文字或显式原图，但不借此把宣传图送入重绘。
-- 复杂照片默认跳过；只有确能理解简单结构时才作简化示意图。模糊、遮挡的结构可按补写规则合理推断补画，补画内容在补写清单中按插图编号说明。redraw 模式下，relation 为 main／supporting 的 photo（未标 `simple_schematic:true`）记为 `skipped_photo`，原位输出 `[…（照片）：未重绘]` 占位，不再静默删除。
+- 复杂照片默认跳过；可理解简单结构时作简化示意图，获准生图时按上表处理。模糊、遮挡的结构可按补写规则合理推断补画，补画内容在补写清单中按插图编号说明。redraw 模式下，relation 为 main／supporting 的 photo（未标 `simple_schematic:true` 且未获准生图）记为 `skipped_photo`，原位输出 `[…（照片）：未重绘]` 占位，不再静默删除。
 - 失败回退（自 0.7.0）：用户选择“重新绘制，失败或照片时保留原图”（确认选项 D）时传 `--image-fallback original`，重绘失败的图和上述照片在原位保留原图裁剪，块上记录 `fallback:{reason,source_sha256}`；回退前重新核对原图哈希，不一致则改为占位。需要去除扫描灰底或背面透字时可附加 `--clean-fallback`，原始哈希校验不变，生成白底清晰 PNG 并额外记录 `cleaned:true` 与 `cleaned_sha256`。该选项只用于 redraw，重试不得改变。
 - 防轻易回退与子图拆分：不得仅因“器材数量多”或“串联装置长”就标记 `redrawable:false`。多面板装置（如 ①②③④ 实验装置组）优先拆为 `subfigures` 独立生成与局部回退；化学高频实验装置优先使用组件库（`funnel`、`separatory_funnel`、`thistle_funnel`、`distillation_flask`、`condenser`、`adapter`、`conical_flask`、`evaporating_dish`、`wash_bottle`、`combustion_tube`、`glass_rod`、`graduated_cylinder`、`dropper` 及扩展 `test_tube`）与 `glass_tube` 双线玻璃导管连接原语，并在进入 `pipeline.py run` 前使用 `figure_components.py preflight <candidates.json> --output-dir <目录>` 批量预检（不消耗正式重试预算）。
-- 复杂化学装置受控生图（v1.5.1+）：对于确需较高手绘表现力的复杂 `apparatus` 图，显式标注 `allow_generative:true` 且 `--image-format png|both` 时允许接入宿主图像生成能力（`drawing:{"generated_png":"..."}`），导入前可用 `figure_components.py clean-image <源图> <目标> --mode generated` 规范化为白底黑线中性灰 PNG，且必须逐项人工/视觉复核温度计位置、进出水口箭头、长进短出深度及所有标注。
+- 复杂化学装置受控生图（v1.5.1+）：对于确需较高手绘表现力的复杂 `apparatus` 图，显式标注 `allow_generative:true` 且 `--image-format auto|png|both` 时允许接入宿主图像生成能力（`drawing:{"generated_png":"..."}`），导入前可用 `figure_components.py clean-image <源图> <目标> --mode generated` 规范化为白底黑线中性灰 PNG，且必须逐项人工/视觉复核温度计位置、进出水口箭头、长进短出深度及所有标注。
 
 ## 理解与关联
 
@@ -70,11 +74,11 @@ layout 为 preserve_problem_facts 时只以影响题意的布局关系判定相�
 }
 ```
 
-figure_type 可用：geometry、coordinates、function、motion、force、circuit、optics、apparatus、structure、flowchart、wave、trajectory、biology、illustration；照片为 photo，只有 `simple_schematic:true` 才重绘。排除类别为 table、formula、watermark、qr、logo、advertisement、decoration；不确定为 unknown。relation 为 main／supporting／unrelated／unknown，只有已确认相关的有效图进入 redraw。unknown 留内部复核，不凭空补画。
+figure_type 可用：geometry、coordinates、function、motion、force、circuit、optics、apparatus、structure、flowchart、wave、trajectory、biology、illustration；照片为 photo，`simple_schematic:true` 或获准 `allow_generative:true` 时重绘。排除类别为 table、formula、watermark、qr、logo、advertisement、decoration；不确定为 unknown。relation 为 main／supporting／unrelated／unknown，只有已确认相关的有效图进入 redraw。unknown 留内部复核，不凭空补画。
 
 ## 绘图场景与科学约束
 
-技术图必须采用 scene 结构化绘图；不直接交给生成式模型。几何、导线、光路、装置和曲线可由以下可控图元组合：
+要求精确几何、接线、读数、光路和曲线的图采用结构化 scene。可用图元如下。
 
 | kind | 主要字段 |
 |---|---|
@@ -88,7 +92,7 @@ figure_type 可用：geometry、coordinates、function、motion、force、circui
 
 每个图元有唯一 id；主体图元的 object_id 对应 understanding.objects。线型可用 stroke_width、dash 和 arrow（none／start／end／both）；填充只能 none／black／white。禁止 arbitrary SVG、脚本、非等比例 transform、颜色、渐变和艺术纹理。
 
-- canvas 宽高为 50–1200，白底黑线；线宽至少 0.5 场景单位。默认交付自包含纯矢量 SVG（`--image-format svg`，`outline_text=True` 通过 `fonttools` 将最终可见文字转为 `<path>` 轮廓，不依赖系统字体环境，内部仍保留 `verified_labels` 供审计）；显式请求 PNG 或 `both` 时，采用 3 倍超采样（`300 dpi`）生成边缘带中性灰平滑抗锯齿（严格 `R==G==B`）的高清 PNG（画布过小时按比例放大至至少 200×150 像素）。单主体优先 400×300，内容不适合则调整画布；多主体横向或纵向布局依含义选择，不通过拉伸满足比例。
+- canvas 宽高为 50–1200，白底黑线；线宽至少 0.5 场景单位。结构化图可交付自包含纯矢量 SVG（`--image-format svg`，`outline_text=True` 通过 `fonttools` 将最终可见文字转为 `<path>` 轮廓，不依赖系统字体环境，内部仍保留 `verified_labels` 供审计）；采用 PNG 或 `both` 时，采用 3 倍超采样（`300 dpi`）生成边缘带中性灰平滑抗锯齿（严格 `R==G==B`）的高清 PNG（画布过小时按比例放大至至少 200×150 像素）。单主体优先 400×300，内容不适合则调整画布；多主体横向或纵向布局依含义选择，不通过拉伸满足比例。
 - labels 每项用 id、target 及 text／runs；对应 label 图元用 label_id 和相同 object_id。上下标用 `{"text":"R"}`、`{"text":"1","script":"sub"}`，上标为 sup，不转成可能歧义的 R1。图内化学标注按真实视觉排版，独立和正文化学仍沿用 LaTeX 源码规则。
 - 标注字体（自 1.1.0，需求 25.1）：脚本用随包 STIX Two Text 衬线字体渲染，默认按教材惯例自动定体——纯字母的物理量符号、点名、线段名（R、P、AB、θ）斜体，数字、单位、含数字的文字、`+`、cm／sin 等多字母单位或函数名正体，中文用系统中文字体；化学式按 IUPAC 元素符号模式（Na、Cl、Fe、CO₂、H₂O、Ca(OH)₂）自动正体，而 `v₀t`、`R₁+R₂`、`AB₁` 等数学物理量保持斜体，O₂ 之类单字母化学式须显式标注。显式写法：图元或 run 加 `"style":"italic"` 或 `"upright"`（`{"text":"N","style":"upright"}` 表示单位牛）。style 只影响排版，不参与与 understanding.labels 的内容比对。字号比例与基线由脚本固定（下标 70%、下沉 25%，上标上抬 40%），不要手动缩小 run。
 - understanding 是生成前的原图结构，不得为了让候选通过而修改。scene.structure 与其一致；objects、connections、labels、arrows 必须对应原图。
@@ -105,7 +109,7 @@ figure_type 可用：geometry、coordinates、function、motion、force、circui
 - 已确认 circle／square 类型的主体有额外的圆形／等边防变形检查；已明确单调趋势可用 `curves:[{"element_id":"curve","trend":"increasing","x_direction":1,"y_direction":-1}]` 检查实际图元，其中方向对应画布坐标，trend 也可为 decreasing。极值和复杂分段仍必须视觉复核，不凭趋势生成原图不存在的曲线数据。
 - 图元、标签或箭头越界会阻止绘图。中文字体优先使用系统中文字体；缺少可用字体时传 `--font`，不得以方框、乱码或删除标签代替。拉丁标注优先随包衬线字体（`assets/fonts/`），缺失时依次找系统 Times New Roman、Latin Modern、Liberation Serif，再回退无衬线字体：此时 `generate` 的 attempt 和 `review-template` 的行带 `font_fallback:true` 并附说明，复核状态只能填 minor_issue（填 pass 会被拒绝），最终 block.redraw 也保留该标记；不得静默忽略。传入 `--font` 时所有标注都用该字体（无斜体），不记降级。
 
-一般不规则教材示意插画允许使用宿主已获准的图像生成能力。必须直接查看真实原图再生成，要求白底黑色、结构和标注准确、无艺术化效果。将真实生成 PNG 放到输入目录内，以 `drawing:{"generated_png":"work/generated-f1.png"}` 接入。脚本检查纯黑白、尺寸及其不等同原图；这不证明生成过程，必须视觉复核。宿主没有图像生成能力时，不假装已调用，按失败降级。技术图不能用此接口绕过结构化要求。
+一般不规则教材示意插画优先使用宿主已获准的图像生成能力。必须直接查看真实原图再生成，要求白底黑色、结构和标注准确、无艺术化效果。将真实生成 PNG 放到输入目录内，以 `drawing:{"generated_png":"work/generated-f1.png"}` 接入。脚本检查纯黑白、尺寸及其不等同原图；这不证明生成过程，必须视觉复核。宿主没有图像生成能力时，不假装已调用，按失败降级。要求精确关系的技术图不能用此接口绕过结构化要求。
 
 ## 命令与状态
 
@@ -120,10 +124,10 @@ python -X utf8 <skill-dir>/scripts/figure_workflow.py plan source.json --text-ou
 先用 text-reviewed.json 输出已完成的正文、公式和表格。依据 plan 结果执行一次确认；没有有效图不询问。已提前授权可传 `--image-mode redraw`；明确不要图片传 ignore；明确原图传 preserve。
 
 ```text
-python -X utf8 <skill-dir>/scripts/figure_workflow.py generate source.json --image-mode redraw [--image-format svg|png|both] [--image-fallback original] --output-dir images --ledger work/attempt1.json
+python -X utf8 <skill-dir>/scripts/figure_workflow.py generate source.json --image-mode redraw [--image-format auto|svg|png|both] [--image-fallback original] --output-dir images --ledger work/attempt1.json
 ```
 
-记录 detected、classified、understood、redrawable、generated、validated、needs_retry、failed 等状态。默认 `image_format='svg'`：交付目录仅写自包含纯矢量 `.svg`（不留隐式 PNG），内部审阅预览图存放在 `-work/review-previews/` 供 `host_vision` 对照；仅显式 `png` 或 `both` 时写 `.png`。非技术插图在 `svg` 默认模式下无结构化 `scene` 时直接走回退策略（占位或授权原图）而不暗中交付位图。首次（attempt 1）结构化绘图因越界、结构校验、碰撞或读数容差失败时，进入 `needs_retry`，允许修正一次 `drawing`。
+记录 detected、classified、understood、redrawable、generated、validated、needs_retry、failed 等状态。显式 `image_format='svg'`：交付目录仅写自包含纯矢量 `.svg`（不留隐式 PNG），内部审阅预览图存放在 `-work/review-previews/` 供 `host_vision` 对照；自动选定或显式 `png` 或 `both` 时写 `.png`。非技术插图在 `svg` 显式模式下无结构化 `scene` 时直接走回退策略（占位或授权原图）而不暗中交付位图。首次（attempt 1）结构化绘图因越界、结构校验、碰撞或读数容差失败时，进入 `needs_retry`，允许修正一次 `drawing`。
 
 ## 真实原图对照与有限重试
 
@@ -131,7 +135,7 @@ python -X utf8 <skill-dir>/scripts/figure_workflow.py generate source.json --ima
 
 宿主必须查看原图区域、原图结构理解，对照真实候选预览图（`view_files.review_preview` 或 `view_files.png`）并核对交付 SVG。逐项比较主体数量、连接、标注及上下标、箭头、相对位置、几何、坐标、黑白、遗漏、无关元素和科学含义。不可仅复制源理解或信任生成模型自述。
 
-在 reviews.json 中保存 `reviews` 数组，每项含 `figure_id`、`attempt`、`source_sha256`、`reviewed_by:"host_vision"`、`status`、`notes`、`checks` 及本次格式对应的证据哈希（默认 `svg` 模式填 `svg_sha256` 与 `review_preview_sha256`；显式 `png`/`both` 模式按模板填 `png_sha256` 及 `svg_sha256`）。哈希取生成 ledger 的对应文件记录并核对实际文件，不能填任意值。
+在 reviews.json 中保存 `reviews` 数组，每项含 `figure_id`、`attempt`、`source_sha256`、`reviewed_by:"host_vision"`、`status`、`notes`、`checks` 及本次格式对应的证据哈希（`svg` 模式填 `svg_sha256` 与 `review_preview_sha256`；`png`/`both` 模式按模板填 `png_sha256` 及 `svg_sha256`）。哈希取生成 ledger 的对应文件记录并核对实际文件，不能填任意值。
 
 checks 必须逐项给出真实布尔判断：subject_count、connections、labels、arrow_directions、relative_positions、geometry、coordinates、black_white、completeness、no_unrelated_elements、scientific_meaning。某项不适用且不会引起错误时可为 true，notes 说明理由。
 
@@ -154,7 +158,7 @@ python -X utf8 <skill-dir>/scripts/figure_workflow.py generate source.json --ima
 
 ## 最终输出
 
-完成后的 figures-reviewed.json 可交给原 export_page.py／export_docx.py；未完成 figure_task 会被导出器拒绝。文件模式 HTML／Markdown 默认引用并复制自包含 `.svg`（`both` 模式同时附带 `.png`）。Word 默认按 OOXML 标准真矢量嵌入：主 `<a:blip>` 指向导出时在内存生成、只存在于 `.docx` 包内的 PNG 回退，`asvg:svgBlip` 扩展指向已验收 `.svg`（磁盘与交付目录不产生重绘 PNG），居中且保持原有比例及分页关联，同时兼容未带 `image_format` 的历史 1.3.0 PNG 台账。图组的 PNG（显式输出、内部预览与补导）一律由同一矢量合成树栅格化，与 SVG 同源。
+完成后的 figures-reviewed.json 可交给原 export_page.py／export_docx.py；未完成 figure_task 会被导出器拒绝。文件模式 HTML／Markdown 在 SVG 模式引用并复制自包含 `.svg`（`both` 模式同时附带 `.png`）。Word 中矢量图按 OOXML 标准真矢量嵌入：主 `<a:blip>` 指向导出时在内存生成、只存在于 `.docx` 包内的 PNG 回退，`asvg:svgBlip` 扩展指向已验收 `.svg`（磁盘与交付目录不产生重绘 PNG），居中且保持原有比例及分页关联，同时兼容未带 `image_format` 的历史 1.3.0 PNG 台账。图组的 PNG（显式输出、内部预览与补导）一律由同一矢量合成树栅格化，与 SVG 同源。
 
 Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确要 Word 不再询问；图片选择“是”不授权 Word。SVG 仍为可编辑矢量文件，Word 嵌入 PNG 不宣称为 Word 原生绘图对象。内部 ledger、源码理解、哈希及失败报告不混入学生正文，只有实际无法重绘位置需简短说明。
 
@@ -178,7 +182,7 @@ Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确�
 ### 图组／子图两级处理、混合路由与跨宿主降级
 
 - **图组**（`figure`）仍是文档插入、排序与交付单位；**子图/分区**（`subfigures` 数组，每项含组内唯一 `subfigure_id`、`label`、`figure_type`、`source_bbox`、`understanding`、`drawing`）是事实理解、路由、复核、重试（每分区最多 2 次，已通过分区不重生成）与局部返修的最小单位。旧版单图输入（无 `subfigures`）保持完全兼容。
-- **分区路由**：技术类子图（电路、仪表、坐标、几何、装置、结构、运动/受力等）必须走结构化 `scene`；仅 `illustration` 或标记 `allow_generative:true` 的教学现象照片可接入宿主图像生成能力（`generated_png`），不得为图省事把含技术子图的整个图组送入生成式模型。任务同时包含需要 `allow_generative:true` + `generated_png` 重绘的插画/照片与纯矢量技术图时，应传入 `--image-format both`，使纯矢量技术图继续以真矢量 `asvg:svgBlip` 嵌入 Word，而含插画子图的图组以经 `clean-image --mode generated` 规范化的 300 DPI 纯白底黑线合成 PNG 嵌入。
+- **分区路由**。子图逐一沿用上表。不得把含精确技术子图的整组交给生图工具。auto 在混合任务解析为 both，结构化图保留 SVG，生成式图片及含位图的合成图使用 PNG。全照片图组按 D 保留整组裁剪或按 A 留占位，手写限制优先。
 - **跨宿主降级**：不绑定特定 AI 平台或在线生图服务。宿主无图像生成工具时，可将可结构化表达的插画降为 `scene` 示意，或在 `drawing` 中显式写 `{"tool_unavailable":true}` 按策略降级为占位或授权原图，不阻断文字、表格、公式及其他插图。
 - **依赖与回退**：
   - 独立子图失败只回退该分区（图组内生成清晰黑白占位或授权原图裁剪），保留已通过子图并合成完整图组。

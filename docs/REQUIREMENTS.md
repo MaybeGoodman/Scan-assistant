@@ -1037,7 +1037,9 @@ Word 插入时必须等比例缩放。
 
 # 34. 输出格式
 
-推荐自 1.4.0 起**默认统一交付**（适用于规则线稿、几何图、电路图、坐标图、实验装置、流程图与物理图文）：
+重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画直接安排生图；复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数、受力和光路等采用可校验的结构化绘制。显式指定格式优先。
+
+结构化场景可交付以下格式。
 
 ```text
 SVG（自包含纯矢量，文字默认转为 <path> 轮廓）
@@ -1047,7 +1049,7 @@ SVG（自包含纯矢量，文字默认转为 <path> 轮廓）
 
 - 任意缩放印刷不失真、Word／PDF 不存在位图缩放发虚与跨机缺字；
 - 线条清晰、可无损转档或二次编辑；
-- 仅在用户明确要求 PNG、位图或双格式时显式导出，或从已审核场景通过 `pipeline.py export-format` 确定性转出。
+- 自动选定 PNG 或用户指定时允许位图交付。已有场景可通过 `pipeline.py export-format` 补导。
 
 ---
 
@@ -1056,7 +1058,7 @@ SVG（自包含纯矢量，文字默认转为 <path> 轮廓）
 如果：
 
 - 用户明确要求导出 PNG／位图／双格式；
-- 明确授权非技术插图由生成式模型绘制并采用 `png` 或 `both` 模式；
+- 由宿主生成或混合任务自动采用 png 或 both。
 
 可生成或确定性转换为：
 
@@ -1076,19 +1078,19 @@ PNG 应满足：
 
 # 36. SVG 与 PNG 关系
 
-自 1.4.0 起默认策略：
+新任务的默认策略为 auto。
 
 ```text
-能够结构化绘制（--image-format svg 默认）
-→ 交付目录与 HTML/Markdown/Word 仅输出自包含纯矢量 SVG
-→ 宿主看图预览缓存留于内部工作目录（不作为交付产物）
-→ 仅用户明确请求位图/双格式时导出 3 倍超采样平滑抗锯齿 PNG（--image-format png|both）
+仅宿主生图 → PNG
+混合任务 → both，按每张图实际产物嵌入
+仅结构化 → SVG，内部预览隔离
+用户指定 svg → 按纯矢量绘制，不把位图改后缀
+宿主不可用 → 结构化替代或执行已授权的回退
 
-不能结构化绘制的非技术插图
-→ svg 默认模式下直接进入占位或授权原图回退，不暗中交付位图；显式 png|both 时方可使用合规黑白 PNG
+保留原图和省略图片时不调用生图工具。
 ```
 
-不得为了视觉审阅而把内部预览 PNG 混入最终交付目录；Word 导出同样直接嵌入真矢量 SVG（历史 1.3.0 未标 `image_format` 的已验收 JSON 保持既有 PNG 嵌入兼容）。
+不得为了视觉审阅而把内部预览 PNG 混入最终交付目录；Word 按实际可用格式嵌入（历史 1.3.0 未标 `image_format` 的已验收 JSON 保持既有 PNG 嵌入兼容）。
 
 ---
 
@@ -1170,7 +1172,7 @@ Word 输出时：
 
 - 插入对应正文位置；
 - 尽量保持原始题目—插图关系；
-- 自 1.4.1 起按 [MS-ODRAWXML] 2.2.3.26 嵌入真矢量图片：主 `<a:blip r:embed>` 指向仅在组装 `.docx` 包时于内存生成、写入 `word/media/` 的 PNG 回退部件，`<a:blip>/<a:extLst>/<a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}">/<asvg:svgBlip r:embed>` 指向已验收的 `word/media/*.svg`（`image/svg+xml`），按 `100 scene units = 1 inch` 等比例缩放；磁盘与任何交付目录不产生重绘 PNG。SVG 不得直接挂在主 `<a:blip>` 上；历史 1.3.0 台账及显式 `png` 模式保持 PNG 嵌入；
+- 纯 SVG 模式自 1.4.1 起按 [MS-ODRAWXML] 2.2.3.26 嵌入真矢量图片：主 `<a:blip r:embed>` 指向仅在组装 `.docx` 包时于内存生成、写入 `word/media/` 的 PNG 回退部件，`<a:blip>/<a:extLst>/<a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}">/<asvg:svgBlip r:embed>` 指向已验收的 `word/media/*.svg`（`image/svg+xml`），按 `100 scene units = 1 inch` 等比例缩放；磁盘与任何交付目录不产生重绘 PNG。SVG 不得直接挂在主 `<a:blip>` 上；历史 1.3.0 台账及显式 `png` 模式保持 PNG 嵌入；
 - 不超过正文宽度；
 - 默认可居中；
 - 不破坏现有 Word 排版规则。
@@ -1742,7 +1744,7 @@ Codex 在实际修改代码前，应先检查：
 - 不强制拉伸；
 - 多主体自动选择比例；
 - 输出白底黑图；
-- 技术图优先结构化绘制；
+- 按第 36 节选择宿主生图或精确绘制；
 - 图片关键结构不改变；
 - 图片关键标注不改变；
 - 重绘后执行校验；
@@ -1764,7 +1766,7 @@ Codex 在实际修改代码前，应先检查：
 
 插件（开始前预扫描）：
 检测到页面中包含 1 张与正文相关的插图。
-请确认图片处理方式：A. 重新绘制插图 / B. 不要图片 / C. 保留原图 / D. 重新绘制，失败或照片时保留原图
+请确认图片处理方式。D 按题意重绘，失败或照片保留原图（推荐）／A 按题意重绘，失败处留占位／C 保留原图／B 省略插图。
 
 用户：
 A（或：重绘）
@@ -2007,9 +2009,9 @@ A（或：重绘）
 
 ## 1.4.0 高质量教学线稿重绘与纯矢量链路
 
-- 默认重绘交付格式升级为 `--image-format svg`（仅用户明确点名 PNG / 位图 / 双格式时切换 `png` 或 `both`；单纯说导出 Word、高清、打印、下载保持 `svg` 默认）。非交付宿主审阅 PNG 隔离在 `<run_id>-work/review-previews/`，永不混入 `<run_id>-images/`、`figures/`、`--format images`、Word 包或交付清单；支持 `pipeline.py export-format --to-format {svg|png|both}` 从已审核场景确定性导出补充格式。
+- 新任务按第 36 节自动选择格式。非交付宿主审阅 PNG 隔离在 `<run_id>-work/review-previews/`，永不混入 `<run_id>-images/`、`figures/`、`--format images`、Word 包或交付清单；支持 `pipeline.py export-format --to-format {svg|png|both}` 从已审核场景确定性导出补充格式。
 - 交付 SVG 默认经 `fonttools` 将混排中英文按字形转为矢量 `<path>` 轮廓（内部与 `block.redraw.verified_labels` 保留文本语义供返修与学生版防泄漏审计）；显式 PNG 使用 3 倍超采样（`LANCZOS`/`BOX`）与纯中性灰平滑抗锯齿（严格 `R == G == B`）。
-- Word 导出默认通过 OOXML 真矢量嵌入（1.4.1 起改为 `asvg:svgBlip` 标准结构，见第 40 节）；`docx_audit.py` 扩展支持 `<a:blip>`（`.svg`）与 `<asvg:svgBlip>` 安全、`viewBox` 宽高比及 `--against` SVG 哈希一致性校验；历史无 `image_format` 的 `1.3.0` JSON 维持原 PNG 嵌入与 `replay_1_3.py` 10 页像素零差异。
+- Word 矢量图导出通过 OOXML 真矢量嵌入（1.4.1 起改为 `asvg:svgBlip` 标准结构，见第 40 节）；`docx_audit.py` 扩展支持 `<a:blip>`（`.svg`）与 `<asvg:svgBlip>` 安全、`viewBox` 宽高比及 `--against` SVG 哈希一致性校验；历史无 `image_format` 的 `1.3.0` JSON 维持原 PNG 嵌入与 `replay_1_3.py` 10 页像素零差异。
 - `figure_components.py` 升级至 `1.4.0`：精修双量程 `meter_dial`、无重字斑 `phys_meter`、双节竖置干电池与三节蓄电池 `phys_battery`、绝缘底座防短接 `phys_knife_switch`、防撞 `phys_lamp_holder`、带尖嘴/水纹/双孔防蒸盖与水蒸气的 `beaker`、酒精灯与铁架台对齐及 `templates`/`instance` 装置复用，新增 `route='curve'` 实物平滑贝塞尔导线与共端出线分叉、断口/灯泡禁区、标注-线条几何碰撞及 `< 0.5 * min_division` 仪表读数严格容差拦截。
 - 同类题生成器 `variants.py` 同步支持纯矢量 `.svg` 配图核验、`svg_frozen` 冻结及 Word 真矢量交付；并沉淀 S01–S05 基准测试夹具清单与纯矢量样卷 `samples/v1_4_redraw/`。
 

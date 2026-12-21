@@ -17,7 +17,7 @@ from confirmation import STRATEGIES, parse, questions, reply_mode, strategy_for
 from export_page import image_source
 import figure_drawing as drawing_engine
 from figure_drawing import (
-    drawing_profile, CHECKS, GROUP_PRINT_WIDTH_MM, IMAGE_FORMATS, SINGLE_PRINT_WIDTH_MM, check_black_white,
+    allows_generative, resolve_format, drawing_profile, CHECKS, GROUP_PRINT_WIDTH_MM, IMAGE_FORMATS, SINGLE_PRINT_WIDTH_MM, check_black_white,
     check_print_readability, compose_group_tiles,
     normalize_image_format, number, render, render_placeholder_svg_tile,
     render_placeholder_tile, safe_svg, verify_unchanged_regions, verify_unchanged_svg_regions,
@@ -33,14 +33,6 @@ REVIEW_STATUSES = ('pass', 'minor_issue', 'major_issue', 'unreliable')
 ACCEPTED = {'pass', 'minor_issue'}
 FALLBACKS = ('placeholder','original')
 LABEL_FORBIDDEN = re.compile(r'[\[\]\n\r]')
-
-
-def allows_generative(item):
-    """Allow generated_png for illustration, or photo/apparatus explicitly opted in via allow_generative=True."""
-    ftype = item.get('figure_type')
-    return ftype == 'illustration' or (
-        ftype in {'photo', 'apparatus'} and item.get('allow_generative') is True
-    )
 
 
 def fingerprint(value):
@@ -166,7 +158,9 @@ def eligible(figure):
 def skipped_photo(figure):
     """A main/supporting photo that redraw mode leaves alone; it must not vanish silently."""
     if figure.get('subfigures'):
-        return False
+        return (figure['relation'] in {'main', 'supporting'}
+                and all(sub['figure_type'] == 'photo' and not _sub_eligible(sub)
+                        for sub in figure['subfigures']))
     return (figure['relation'] in {'main','supporting'} and figure['figure_type']=='photo'
             and figure.get('simple_schematic') is not True and figure.get('allow_generative') is not True)
 
@@ -198,8 +192,9 @@ def drawing_plan(candidates, strategy, image_format):
     return profiles
 
 
-def plan(document, *, mode=None, response=None, redraw_strategy=None, image_format='svg'):
+def plan(document, *, mode=None, response=None, redraw_strategy=None, image_format='auto'):
     candidates = figures(document)
+    image_format = resolve_format(candidates, image_format)
     if mode not in {None,'ignore','preserve','redraw'}:
         raise ValueError('Unknown image mode')
     reply = parse(response, ['image']) if response is not None else {}
@@ -211,7 +206,7 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None, image_form
     if mode is not None and answered is not None and mode!=answered:
         raise ValueError('Conflicting current-task image choices')
     choice = mode or answered
-    valid = [f['figure_id'] for f in candidates if eligible(f)]
+    valid = [f['figure_id'] for f in candidates if eligible(f) or skipped_photo(f)]
     if choice is None and valid:
         menu = questions(len(valid))
         prompt = menu[0]['title'] + '\n' + '\n'.join(
@@ -228,10 +223,24 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None, image_form
                 "建议按子图分区处理以免单一复杂子图拖垮整组"
             )
     result = {'task_id':document['figure_task']['task_id'],'status':'ready' if valid or choice=='preserve' else 'no_figures',
-              'redraw_strategy':strategy, 'drawing_plan':profiles,
+              'redraw_strategy':strategy, 'drawing_plan':profiles, 'image_format':image_format,
               'image_fallback':reply.get('image_fallback'),
               'image_mode':choice or 'ignore','prompt':None,'figure_ids':valid,
               'uncertain_figures':[f['figure_id'] for f in candidates if f['relation']=='unknown' or f['figure_type']=='unknown']}
+    if choice == 'redraw':
+        jobs = []
+        for figure in candidates:
+            for item in figure.get('subfigures') or [figure]:
+                key = figure['figure_id']
+                if item.get('subfigure_id'):
+                    key += ':' + item['subfigure_id']
+                profile = profiles.get(key, {})
+                if profile.get('preferred') != 'host_image_generation' or item.get('drawing'):
+                    continue
+                jobs.append({'id': key, 'source': item.get('source_path') or figure['source_path'],
+                             'strategy': strategy, 'verify': profile['focus'],
+                             'facts': item.get('understanding', {}), 'result_field': 'drawing.generated_png'})
+        result['host_image_jobs'] = jobs
     if warnings:
         result['warnings'] = warnings
     return result
@@ -479,7 +488,21 @@ def _accepted_attempt(record, key='attempts'):
 def _generate_or_reuse(item, record, figure, base, output_dir, font_path, renderer, reuse=None, *,
                        image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
     sid = item.get('subfigure_id')
+    width = item.get('target_width_mm') or _print_width_mm(figure, sid, print_target)
+    renderer = fingerprint([renderer, print_target, width, bool(enforce_key_facts)])
     source = item.get('source_path') or figure['source_path']
+    if record.get('state') == 'validated':
+        # A layout-only retry can change the physical scale without changing any pixels.
+        entry = record['attempts'][-1]
+        key = _definition_key(item, figure, base, sha256(image_source(base, source)), renderer)
+        if entry.get('reuse_key') != key:
+            scene = item.get('drawing', {}).get('scene')
+            if scene and (enforce_key_facts or scene.get('enforce_readability')):
+                report = check_print_readability(scene, font_path=font_path, target_width_mm=width)
+                if not report['ok']:
+                    raise ValueError('; '.join(report['issues']))
+            entry['reuse_key'] = key
+        return
     if record.get('state') in {'pending', None}:
         source_hash = sha256(image_source(base, source))
         key = _definition_key(item, figure, base, source_hash, renderer)
@@ -496,7 +519,7 @@ def _generate_or_reuse(item, record, figure, base, output_dir, font_path, render
     count = len(record['attempts'])
     _generate_one_item(item, record, figure['figure_id'], sid, base, output_dir, font_path, figure['source_path'],
                        image_format=image_format, preview_dir=preview_dir, enforce_key_facts=enforce_key_facts,
-                       print_width_mm=_print_width_mm(figure, sid, print_target))
+                       print_width_mm=width)
     if len(record['attempts']) > count:
         record['attempts'][-1]['reuse_key'] = _definition_key(item, figure, base, record['source_sha256'], renderer)
 
@@ -922,8 +945,10 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
 
 def generate(document, base, output_dir, *, mode=None, response=None, previous=None, font_path=None,
              image_fallback=None, redraw_strategy=None, disallow_handwriting_fallback=False, reuse_from=None,
-             image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone',
+             image_format='auto', preview_dir=None, enforce_key_facts=True, print_target='standalone',
              clean_fallback=False):
+    if previous and image_format == 'auto':
+        image_format = previous.get('image_format', 'svg')
     if previous and mode is None and response is None:
         mode = previous['image_mode']
     choice = plan(document,mode=mode,response=response,redraw_strategy=redraw_strategy,image_format=image_format)
@@ -935,7 +960,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
     elif choice['image_fallback'] and image_fallback != choice['image_fallback']:
         raise ValueError('图片回退方式与回复冲突')
     fallback = fallback_choice(choice['image_mode'],image_fallback)
-    image_format = normalize_image_format(image_format)
+    image_format = choice['image_format']
     base, output_dir = Path(base).resolve(),Path(output_dir).resolve()
     if not output_dir.is_relative_to(base):
         raise ValueError('Keep generated figures inside the input directory')
@@ -961,6 +986,8 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
         old_ledger, reuse_base = load_reuse(reuse_from, base)
         if (old_ledger.get('image_mode') == choice['image_mode']
                 and strategy_for(choice['image_mode'], previous=old_ledger) == strategy
+                and old_ledger.get('print_target') == print_target
+                and old_ledger.get('enforce_key_facts') == bool(enforce_key_facts)
                 and old_ledger.get('image_fallback', 'placeholder') == fallback):
             reused_records = {r['figure_id']: r for r in old_ledger['records']}
             reused_defs = {f['figure_id']: f for f in figures(old_ledger['document'])}
@@ -968,6 +995,9 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
         if (previous.get('renderer') is not None and previous['renderer'] != renderer
                 or previous.get('disallow_handwriting_fallback', False) != bool(disallow_handwriting_fallback)):
             raise ValueError('Retry renderer or handwriting policy changed; start a new run with --reuse-from')
+        if (previous.get('print_target', 'standalone') != print_target
+                or previous.get('enforce_key_facts', False) != bool(enforce_key_facts)):
+            raise ValueError('Retry validation context changed; start a new run')
         check_filled(deepcopy(previous), [], base)
         if (previous.get('task_id')!=ledger['task_id'] or previous.get('image_mode')!=ledger['image_mode']
                 or previous.get('text_hash')!=ledger['text_hash']):
@@ -1418,7 +1448,8 @@ def complete(ledger, reviews, base, *, font_path=None):
         fdef = definitions[record['figure_id']]
         if record['state'] in {'failed','skipped_photo'}:
             reason = 'photo' if record['state']=='skipped_photo' else 'failed'
-            hw_blocked = _handwriting_blocks_original(fdef, disallow_hw)
+            hw_blocked = (_handwriting_blocks_original(fdef, disallow_hw) or any(
+                _handwriting_blocks_original(sub, disallow_hw) for sub in fdef.get('subfigures', [])))
             if fallback=='original' and not hw_blocked:
                 try:
                     current = sha256(image_source(base,fdef['source_path']))
@@ -1495,6 +1526,17 @@ def complete(ledger, reviews, base, *, font_path=None):
             blocks.append(block)
         else:
             raise ValueError(f'插图 {record["figure_id"]} 处于未完成状态 {record["state"]}')
+    if ledger['image_mode'] != 'ignore':
+        required = {fid for fid, definition in definitions.items()
+                    if (preservable(definition) if ledger['image_mode'] == 'preserve'
+                        else eligible(definition) or skipped_photo(definition))}
+        def positions(rows):
+            return [fid for block in rows
+                    if (fid := (block.get('figure_placeholder') or {}).get('figure_id')
+                        or (block.get('figure_id') if block.get('type') == 'image' else None)) in required]
+        before, after = positions(result['blocks']), positions(blocks)
+        if before != after or set(after) != required:
+            raise ValueError('Missing, duplicated or reordered teaching figures')
     result['blocks']=blocks
     result['figure_processing']={'task_id':ledger['task_id'],'image_mode':ledger['image_mode'],
                                 'image_format':image_format,'status':'completed',
@@ -1640,6 +1682,10 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                 sid = sr['subfigure_id']
                 if sid not in sub_targets:
                     if _accepted_attempt(sr):
+                        if sr['state'] == 'validated':
+                            _generate_or_reuse(sub_def_map[sid], sr, figure, base, output_dir, font_path, renderer,
+                                               image_format=image_format, preview_dir=prv_dir,
+                                               enforce_key_facts=enforce_key_facts, print_target=print_target)
                         sr['attempts'][-1]['reused'] = True
                     continue
                 tkey = f'{fid}:{sid}'
@@ -1709,7 +1755,7 @@ def main():
         p.add_argument('source',help='Reviewed document with host figure_task annotations')
         if command!='complete':
             p.add_argument('--image-mode',choices=['ignore','preserve','redraw'])
-            p.add_argument('--image-format',choices=IMAGE_FORMATS,default='svg')
+            p.add_argument('--image-format',choices=('auto', *IMAGE_FORMATS),default='auto')
             p.add_argument('--redraw-strategy',choices=STRATEGIES)
             p.add_argument('--response',help='Actual reply to the active image question')
         if command=='plan': p.add_argument('--text-output',help='Save independent text/formula/table result')
@@ -1721,7 +1767,8 @@ def main():
             p.add_argument('--disallow-handwriting-fallback', action='store_true')
             p.add_argument('--clean-fallback', action='store_true',
                            help='Remove gray paper background and bleed-through from original fallback crops')
-            p.add_argument('--enforce-key-facts', action='store_true')
+            p.add_argument('--enforce-key-facts', action='store_true', default=True, help='Always enabled')
+            p.add_argument('--print-target', choices=('standalone', 'word'), default='standalone')
             p.add_argument('--previous',help='Reviewed ledger of the first failed attempt')
             p.add_argument('--font',help='Font supporting the original labels')
             p.add_argument('--review-template',help='Also write a review template with prefilled hashes and null judgements')
@@ -1735,6 +1782,10 @@ def main():
     args=parser.parse_args()
     source=Path(args.source).resolve()
     document=json.loads(source.read_text(encoding='utf-8'))
+    if args.command in {'plan', 'generate'} and any(
+            'figure_file' in fig for fig in document.get('figure_task', {}).get('figures', [])):
+        from pipeline import inline_figure_files
+        inline_figure_files(document, source.parent)
     if args.command=='plan':
         result=plan(document,mode=args.image_mode,response=args.response,redraw_strategy=args.redraw_strategy,image_format=args.image_format)
         if args.text_output: write_json(args.text_output,text_document(document))
@@ -1747,7 +1798,7 @@ def main():
                         previous=previous,font_path=args.font,image_fallback=args.image_fallback,
                         reuse_from=args.reuse_from, disallow_handwriting_fallback=args.disallow_handwriting_fallback,
                         image_format=args.image_format, preview_dir=args.preview_dir,
-                        enforce_key_facts=args.enforce_key_facts,
+                        enforce_key_facts=args.enforce_key_facts, print_target=args.print_target,
                         clean_fallback=args.clean_fallback)
         write_json(args.ledger,ledger)
         if args.review_template: write_json(args.review_template,review_template(ledger))

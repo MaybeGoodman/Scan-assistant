@@ -536,7 +536,7 @@ def finish_figures(run, state, result, ledger, attempt):
 
 def run_command(candidates, run_id, *, source, scope='main', preserve=(), include_handwriting=False,
                 image_mode=None, image_fallback=None, redraw_strategy=None, disallow_handwriting_fallback=False,
-                image_format='svg', fmt='html', word_confirmed=False, font=None, output,
+                image_format='auto', fmt='html', word_confirmed=False, font=None, output,
                 output_mode='original', chemistry_format='native',
                 paste_target='axmath', blank_latex='underline', reuse_from=None,
                 visual_review=False, renderer=None, dpi=200, reuse_render_from=None,
@@ -547,7 +547,8 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
         raise ValueError('run-id 只能包含字母、数字、下划线和连字符，长度 1–32')
     if fmt not in FORMATS:
         raise ValueError('format 只能为 html、docx 或 images')
-    image_format = normalize_image_format(image_format)
+    if image_format != 'auto':
+        image_format = normalize_image_format(image_format)
     if fmt == 'docx' and word_confirmed is not True:
         raise ValueError('生成 Word 前必须已得到用户确认，并传入 --word-confirmed')
     if fmt == 'docx' and Path(output).suffix.lower() != '.docx':
@@ -616,6 +617,9 @@ def _run(run, state, candidates):
     strategy = strategy_for(options['image_mode'], previous=options)
     decision = plan(document, mode=options['image_mode'], redraw_strategy=strategy,
                     image_format=options.get('image_format', 'svg'))
+    if decision['status'] == 'awaiting_confirmation':
+        raise ValueError(decision['prompt'])
+    options['image_format'] = decision['image_format']
     text_output = run.at('text-reviewed.json')
     write_new(text_output, text_document(document))
     state['files']['text_reviewed'] = rel(run.base, text_output)
@@ -1095,8 +1099,8 @@ def main():
     p.add_argument('--include-handwriting', action='store_true')
     p.add_argument('--redraw-strategy', choices=STRATEGIES)
     p.add_argument('--image-mode', choices=MODES)
-    p.add_argument('--image-format', choices=IMAGE_FORMATS, default='svg',
-                   help='Deliverable redraw format: svg (default), png, or both')
+    p.add_argument('--image-format', choices=('auto', *IMAGE_FORMATS), default='auto',
+                   help='Deliverable redraw format: auto (default), svg, png, or both')
     p.add_argument('--image-fallback', choices=FALLBACKS,
                    help='redraw only: keep the original crop for failed figures and photos (original)')
     p.add_argument('--clean-fallback', action='store_true',
