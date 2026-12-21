@@ -194,7 +194,8 @@ class ComponentTests(unittest.TestCase):
             self.assertEqual(letter['style'], 'upright')  # 25.1: meter letters are upright
 
     def test_every_component_renders_in_each_allowed_orientation(self):
-        examples = {'rheostat': {'slider': .2}, 'battery': {'cells': 3, 'positive': 'b', 'mark_positive': True},
+        examples = {'four_stroke': {'stroke': 'compression', 'progress': .4},
+                    'rheostat': {'slider': .2}, 'battery': {'cells': 3, 'positive': 'b', 'mark_positive': True},
                     'switch': {'state': 'closed'}, 'switch_spdt': {'to': 'c'}, 'voltmeter': {'subscript': '2'},
                     'meter_dial': {'needle': 2, 'unit': 'A', 'terminals': ['-', '0.6', '3']},
                     'beaker': {'liquid': .4}, 'test_tube': {'liquid': .5}, 'flask': {'liquid': .3, 'stopper': True},

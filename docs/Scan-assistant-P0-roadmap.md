@@ -1,6 +1,6 @@
 # Scan-assistant 图片生成与执行效率优化方案
 
-审查基线为 [1.5.1 · fc4bc92](https://github.com/MaybeGoodman/Scan-assistant/tree/fc4bc92a3fabb4bc39db0a77d0d1f6306aad55d1)。本轮为 1.5.2 候选版本，覆盖 P0 和宿主生图优先的要求。P1、P2 为后续开发计划。当前功能约定以 [REQUIREMENTS.md](REQUIREMENTS.md) 为准。
+审查基线为 [1.5.1 · fc4bc92](https://github.com/MaybeGoodman/Scan-assistant/tree/fc4bc92a3fabb4bc39db0a77d0d1f6306aad55d1)。本轮为 1.5.2 候选版本，覆盖 P0 和宿主生图优先的要求。P1 已进入 [1.6.0 候选版本](Scan-assistant-P1.md)，P2 为后续开发计划。当前功能约定以 [REQUIREMENTS.md](REQUIREMENTS.md) 为准。
 
 ## 一、交付目标
 

@@ -4,6 +4,8 @@ The host detects/classifies/understands images and compares the real outputs.
 This module neither performs OCR nor calls an image/vision service.
 """
 import argparse
+from figure_recipes import materialize, blend_overlay
+from figure_accel import stage, remember, restore, cache_root
 import shutil
 from copy import deepcopy
 import hashlib
@@ -489,7 +491,8 @@ def _generate_or_reuse(item, record, figure, base, output_dir, font_path, render
                        image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
     sid = item.get('subfigure_id')
     width = item.get('target_width_mm') or _print_width_mm(figure, sid, print_target)
-    renderer = fingerprint([renderer, print_target, width, bool(enforce_key_facts)])
+    environment = renderer
+    renderer = fingerprint([renderer, image_format, print_target, width, bool(enforce_key_facts)])
     source = item.get('source_path') or figure['source_path']
     if record.get('state') == 'validated':
         # A layout-only retry can change the physical scale without changing any pixels.
@@ -519,7 +522,7 @@ def _generate_or_reuse(item, record, figure, base, output_dir, font_path, render
     count = len(record['attempts'])
     _generate_one_item(item, record, figure['figure_id'], sid, base, output_dir, font_path, figure['source_path'],
                        image_format=image_format, preview_dir=preview_dir, enforce_key_facts=enforce_key_facts,
-                       print_width_mm=width)
+                       print_width_mm=width, environment=environment)
     if len(record['attempts']) > count:
         record['attempts'][-1]['reuse_key'] = _definition_key(item, figure, base, record['source_sha256'], renderer)
 
@@ -579,9 +582,10 @@ def _print_width_mm(figure, subfigure_id=None, print_target='standalone'):
     return float(explicit or GROUP_PRINT_WIDTH_MM) / max(1, cols)
 
 
+@stage("candidate")
 def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, parent_source_path, *,
                        image_format='svg', preview_dir=None, enforce_key_facts=False,
-                       print_width_mm=SINGLE_PRINT_WIDTH_MM):
+                       print_width_mm=SINGLE_PRINT_WIDTH_MM, environment=None, preflight=False):
     """Generate one attempt for a single figure or a single subfigure partition."""
     image_format = normalize_image_format(image_format)
     source_rel = item.get('source_path') or parent_source_path
@@ -606,8 +610,12 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
     record.update(understood=True, redrawable=True)
     drawing = item.get('drawing', {})
     # Cross-host degradation: host explicitly reports image generation tool unavailable (V1.1 4.1)
+    if 'recipe_error' in drawing:
+        raise ValueError('Invalid recipe: ' + drawing['recipe_error'])
     if drawing.get('tool_unavailable') is True:
         raise ValueError('tool_unavailable: 当前宿主无可用图像生成工具，已按策略降级')
+    if 'scene' in drawing and ('overlay' in drawing or 'generated_png' in drawing):
+        raise ValueError('Use overlay with generated_png, not a competing scene')
     structured = not allows_generative(item)
     if structured and 'scene' not in drawing:
         raise ValueError('Technical diagrams require structured drawing')
@@ -635,12 +643,26 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
             _validate_key_facts(item, drawing['scene'], expanded, enforce=enforce_key_facts)
             verified_labels = _verified_labels_from_scene(expanded)
             if enforce_key_facts or drawing['scene'].get('enforce_readability'):
-                rd = check_print_readability(drawing['scene'], font_path=font_path,
+                rd = check_print_readability(expanded, _expanded=True, font_path=font_path,
                                              target_width_mm=item.get('target_width_mm') or print_width_mm)
                 if not rd['ok']:
                     raise ValueError('; '.join(rd['issues']))
-            hashes = render(drawing['scene'], svg or internal_svg, png, preview_png_path=prv,
-                            understanding=item['understanding'], font_path=font_path, outline_text=True)
+            targets = {k: v for k, v in [('scene.svg', svg or internal_svg), ('scene.png', png),
+                                         ('preview.png', prv)] if v is not None}
+            hashes = None
+            cache_key = None
+            root = cache_root(base)
+            if environment and (preflight or (root and root.is_dir())):
+                cache_key = fingerprint([environment, source_hash, expanded, item['understanding'], sorted(targets)])
+                # Width-sensitive checks above run even on hits. Pixel scaling here is scene-based.
+                if root and (root / cache_key).is_dir():
+                    drawing_engine.validate_scene(expanded, item['understanding'])
+                    hashes = restore(base, cache_key, targets)
+            if hashes is None:
+                hashes = render(expanded, svg or internal_svg, png, preview_png_path=prv, _expanded=True,
+                                understanding=item['understanding'], font_path=font_path, outline_text=True)
+            if preflight and cache_key and not hashes.get('preview_reused'):
+                remember(base, cache_key, targets, hashes)
             if internal_svg is not None:
                 hashes['internal_svg_sha256'] = hashes.pop('svg_sha256')
             check_target = png or prv
@@ -666,10 +688,17 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
             raise ValueError('A crop or copy is not a generated illustration')
         check_black_white(generated)
         png.parent.mkdir(parents=True, exist_ok=True)
-        with png.open('xb') as stream:
-            stream.write(generated.read_bytes())
-        hashes = {'png_sha256': sha256(png)}
-        svg_relative, method = None, 'generative'
+        if 'overlay' in drawing:
+            expanded = blend_overlay(generated, png, drawing, item['understanding'], print_width_mm, font_path)
+            verified_labels = _verified_labels_from_scene(expanded)
+            method = 'hybrid'
+        else:
+            with png.open('xb') as stream:
+                stream.write(generated.read_bytes())
+            method = 'generative'
+        hashes = {'png_sha256': sha256(png), 'background_sha256': sha256(generated)}
+        svg_relative = None
+        image_format = 'png'
         check_black_white(png)
     entry = {'attempt': attempt, 'image_format': image_format,
              'png_path': png.relative_to(base).as_posix() if png is not None else None,
@@ -707,6 +736,7 @@ def _verify_untouched_subfigures(base, prev, new):
                                  new_ras, new['subfigure_regions'], ids)
 
 
+@stage("composition")
 def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow_hw, font_path, *,
                             reuse=None, renderer=None, image_format='svg', preview_dir=None,
                             clean_fallback=False):
@@ -947,6 +977,10 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
              image_fallback=None, redraw_strategy=None, disallow_handwriting_fallback=False, reuse_from=None,
              image_format='auto', preview_dir=None, enforce_key_facts=True, print_target='standalone',
              clean_fallback=False):
+    if any('recipe' in (item.get('drawing') or {}) for f in figures(document)
+           for item in f.get('subfigures') or [f]):
+        document = materialize(deepcopy(document), isolate=True)
+    automatic = previous.get('auto_format', False) if previous else image_format == 'auto'
     if previous and image_format == 'auto':
         image_format = previous.get('image_format', 'svg')
     if previous and mode is None and response is None:
@@ -965,8 +999,8 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
     if not output_dir.is_relative_to(base):
         raise ValueError('Keep generated figures inside the input directory')
     prv_dir = (_resolve_preview_dir(base, output_dir, choice['task_id'], preview_dir)
-               if image_format == 'svg' and choice['image_mode'] == 'redraw' else None)
-    ledger = {'schema_version':1,'task_id':choice['task_id'],'image_mode':choice['image_mode'],
+               if (image_format == 'svg' or (automatic and image_format == 'both')) and choice['image_mode'] == 'redraw' else None)
+    ledger = {'schema_version':1,'auto_format':automatic,'task_id':choice['task_id'],'image_mode':choice['image_mode'],
               'image_format':image_format,
               'image_fallback':fallback,
               'clean_fallback':bool(clean_fallback),
@@ -1120,7 +1154,8 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                     candidate = None
                 _generate_or_reuse(figure, record, figure, base, output_dir, font_path, renderer,
                                    (candidate, reuse_base),
-                                   image_format=image_format, preview_dir=prv_dir,
+                                   image_format=resolve_format([figure]) if automatic else image_format,
+                                   preview_dir=prv_dir,
                                    enforce_key_facts=enforce_key_facts, print_target=print_target)
         except (ValueError,KeyError,TypeError,OSError) as exc:
             record.update(state='failed',failed=True,reason=str(exc))
@@ -1173,6 +1208,15 @@ def _review_rows(ledger):
             yield (fid, None, entry['attempt'], False), source, entry, parent, parent
 
 
+def review_groups(kind, group=False, hybrid=False):
+    focus = '顺序、编号、裁切、跨图关系' if group else drawing_engine.PROFILE_FOCUS.get(kind, '结构与题意')
+    if hybrid:
+        focus += '、底图锚点、标注对齐'
+    return {focus: ['scientific_meaning', 'connections', 'geometry', 'coordinates', 'arrow_directions'],
+            '主体、标注与相对位置': ['subject_count', 'labels', 'relative_positions'],
+            '黑白、完整性与杂项': ['black_white', 'completeness', 'no_unrelated_elements']}
+
+
 def review_template(ledger):
     rows = []
     strategy = strategy_for(ledger['image_mode'], previous=ledger)
@@ -1182,6 +1226,7 @@ def review_template(ledger):
             continue
         review_png = entry.get('png_path') or entry.get('review_preview_path')
         row = {'figure_id': fid, 'attempt': attempt, 'reviewed_by': 'host_vision',
+               'review_groups': review_groups(record.get('figure_type'), group, entry.get('drawing_method') == 'hybrid'),
                'status': None, 'notes': [], 'checks': dict.fromkeys(CHECKS),
                'allowed_statuses': allowed_statuses(entry),
                'view_files': {'source': source, 'png': review_png}}
@@ -1295,6 +1340,17 @@ def check_filled(ledger, reviews, base):
             errors.append(_review_error(key, {}, 'identity', 'unknown, stale or duplicate review'))
             continue
         _, entry, record, _ = match
+        if 'group_checks' in row:
+            groups = review_groups(record.get('figure_type'), key[3], entry.get('drawing_method') == 'hybrid')
+            answers = row['group_checks']
+            checks = row.get('checks', {})
+            if (not isinstance(answers, dict) or set(answers) != set(groups)
+                    or any(type(value) is not bool for value in answers.values())
+                    or not isinstance(checks, dict) or any(v is not None for v in checks.values())):
+                errors.append(_review_error(key, entry, 'group_checks', 'Explicitly attest each group once'))
+                continue
+            row = dict(row, checks={field: answers[name] for name, fields in groups.items() for field in fields})
+            row.pop('group_checks')
         submitted[key] = row
         errors.extend(_review_error(key, entry, field, reason)
                       for field, reason in _submission_checks(entry, row))
@@ -1354,6 +1410,7 @@ def failed_figures(ledger):
              if sub.get('failed')]]
 
 
+@stage("review_and_assembly")
 def complete(ledger, reviews, base, *, font_path=None):
     ledger = deepcopy(ledger)
     base = Path(base).resolve()
@@ -1538,7 +1595,23 @@ def complete(ledger, reviews, base, *, font_path=None):
         if before != after or set(after) != required:
             raise ValueError('Missing, duplicated or reordered teaching figures')
     result['blocks']=blocks
-    result['figure_processing']={'task_id':ledger['task_id'],'image_mode':ledger['image_mode'],
+    manifest = []
+    for record in ledger['records']:
+        accepted = _accepted_attempt(record, 'composite_attempts' if record.get('is_group') else 'attempts') or {}
+        fid = record['figure_id']
+        manifest.append({'figure_id': fid, 'state': record['state'],
+                         'format': accepted.get('image_format'),
+                         'method': accepted.get('drawing_method', record['state']),
+                         'fallback': ('original' if fid in used_fallback else
+                                      'placeholder' if record['state'] in {'failed', 'skipped_photo'} else None),
+                         'reason': fallback_errors.get(fid) or record.get('reason') or
+                                   ('photo' if record['state'] == 'skipped_photo' else None),
+                         'preview_reused': bool(accepted.get('preview_reused')),
+                         'tiles': [{'id': sub['subfigure_id'], 'state': sub['state'],
+                                    'method': (_accepted_attempt(sub) or {}).get('drawing_method'),
+                                    'format': (_accepted_attempt(sub) or {}).get('image_format'),
+                                    'reason': sub.get('reason')} for sub in record.get('subfigures', [])]})
+    result['figure_processing']={'assets':manifest,'task_id':ledger['task_id'],'image_mode':ledger['image_mode'],
                                 'image_format':image_format,'status':'completed',
                                  'redraw_strategy':strategy_for(ledger['image_mode'], previous=ledger),
                                 'image_fallback':fallback,
@@ -1612,8 +1685,9 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
 
     new_version = int(previous_ledger.get('task_version', 1)) + 1
     prv_dir = (_resolve_preview_dir(base, output_dir, f"{previous_ledger['task_id']}-v{new_version}", preview_dir)
-               if image_format == 'svg' and previous_ledger['image_mode'] == 'redraw' else None)
+               if (image_format == 'svg' or previous_ledger.get('auto_format') and image_format == 'both') and previous_ledger['image_mode'] == 'redraw' else None)
     new_ledger = {
+        'auto_format': previous_ledger.get('auto_format', False),
         'schema_version': 1, 'asset_base': str(base), 'renderer': renderer,
         'font_path': str(font_path) if font_path else None,
         'task_id': previous_ledger['task_id'],
@@ -1701,6 +1775,7 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                     sdef['understanding'] = new_u
                 if tkey in updated_drawings:
                     sdef['drawing'] = deepcopy(updated_drawings[tkey])
+                    materialize(doc, isolate=True)
                 sr.update(state='pending', validated=False, failed=False, generated=False, attempts=[])
                 sr.pop('reason', None)
                 sr.pop('dependency_failed', None)
@@ -1733,11 +1808,13 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                 figure['understanding'] = new_u
             if fid in updated_drawings:
                 figure['drawing'] = deepcopy(updated_drawings[fid])
+                materialize(doc, isolate=True)
             record.update(state='pending', validated=False, failed=False, generated=False, attempts=[])
             record.pop('reason', None)
             try:
                 _generate_or_reuse(figure, record, figure, base, output_dir, font_path, renderer,
-                                   image_format=image_format, preview_dir=prv_dir,
+                                   image_format=resolve_format([figure]) if new_ledger['auto_format'] else image_format,
+                                   preview_dir=prv_dir,
                                    enforce_key_facts=enforce_key_facts, print_target=print_target)
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 record.update(state='failed', failed=True, reason=str(exc))

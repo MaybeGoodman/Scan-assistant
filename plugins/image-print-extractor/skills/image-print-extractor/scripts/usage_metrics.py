@@ -25,7 +25,7 @@ def _logs(path):
 def summarize_host(path, host):
     if not path:
         return dict.fromkeys((*TOKEN_FIELDS, 'model_calls', 'wall_seconds'), UNAVAILABLE)
-    records, totals = {}, {}
+    records, totals, durations = {}, {}, {}
     for row in _logs(path):
         if host == 'codex':
             payload = row.get('payload', {})
@@ -39,6 +39,8 @@ def summarize_host(path, host):
         usage = message.get('usage')
         if identifier and isinstance(usage, dict):
             records.setdefault(identifier, {}).update(usage)
+            if host == 'normalized' and type(row.get('seconds')) in (float, int) and row['seconds'] >= 0:
+                durations[identifier] = (row.get('stage', 'model'), row['seconds'])
 
     def normalized(usage):
         if host == 'claude':
@@ -62,6 +64,13 @@ def summarize_host(path, host):
         values = [row.get(field) for row in rows]
         result[field] = sum(values) if values and all(type(value) is int for value in values) else UNAVAILABLE
     result['model_calls'] = len(records) if host != 'codex' and records else UNAVAILABLE
+    if durations:
+        stages = {}
+        for label, seconds in durations.values():
+            group = stages.setdefault(str(label), {'calls': 0, 'seconds': 0})
+            group['calls'] += 1
+            group['seconds'] += seconds
+        result['host_stages'] = stages
     result['wall_seconds'] = UNAVAILABLE
     return result
 
@@ -70,7 +79,8 @@ def summarize_local(path):
     if not path:
         return UNAVAILABLE
     data = read_json(path)
-    return {'commands': data['commands'],
+    return {'commands': data['commands'], 'stages': data.get('stages', {}),
+            'preview_hits': len(data.get('preview_hits', [])),
             'figure_render_attempts': len(data['render_attempts']),
             'figure_reuse_hits': len(data['reused_figures']),
             'unique_figure_images_sent_for_review': len(data['figure_view_files']),

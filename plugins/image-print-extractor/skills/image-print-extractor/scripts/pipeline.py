@@ -5,6 +5,11 @@ It only calls the existing functions in order and manages file names. Every safe
 unfinished tasks) stays inside those functions. It stops wherever host vision is needed.
 """
 import argparse
+if __name__ == '__main__':
+    from doctor import guard_cli
+    guard_cli()
+
+from figure_accel import stage, measuring
 import json
 from pathlib import Path
 import re
@@ -355,6 +360,7 @@ def export_format_command(state_path, to_format, output_dir):
     return manifest
 
 
+@stage("export")
 def export_result(run, state, source, output=None, report_name='word.review.json'):
     options = state['options']
     output = Path(output or options['output']).resolve()
@@ -430,6 +436,7 @@ def _visual_status(run, state, record, ledger_path):
     return state
 
 
+@stage("word_pages")
 def _render_word(run, state):
     from docx_render_review import render_review
 
@@ -619,6 +626,7 @@ def _run(run, state, candidates):
                     image_format=options.get('image_format', 'svg'))
     if decision['status'] == 'awaiting_confirmation':
         raise ValueError(decision['prompt'])
+    options['auto_format'] = options['image_format'] == 'auto'
     options['image_format'] = decision['image_format']
     text_output = run.at('text-reviewed.json')
     write_new(text_output, text_document(document))
@@ -630,7 +638,7 @@ def _run(run, state, candidates):
                       clean_fallback=options.get('clean_fallback', False),
                       disallow_handwriting_fallback=options.get('disallow_handwriting_fallback', False),
                       reuse_from=options.get('reuse_from'),
-                      image_format=options.get('image_format', 'svg'),
+                      image_format='auto' if options.get('auto_format') else options.get('image_format', 'svg'),
                       preview_dir=run.preview_dir(),
                       enforce_key_facts=True,
                       print_target='word' if options_format(state) == 'docx' else 'standalone')
@@ -999,7 +1007,7 @@ def _finalize(run, state, resolutions_path, output):
     return state
 
 
-def record_metrics(run, state, command, started):
+def record_metrics(run, state, command, started, stages):
     path = run.work / 'metrics.json'
     data = read_json(path) if path.is_file() else {
         'schema_version': 1,
@@ -1009,6 +1017,10 @@ def record_metrics(run, state, command, started):
                      'word_pages': 'pages decoded locally; pending counts full pages for host viewing',
                      'model_metrics': 'UNAVAILABLE: provide a separate host usage log'},
         'commands': {}, 'render_attempts': [], 'figure_view_files': [], 'figure_svgs': [], 'word_renders': []}
+    for name, sample in stages.items():
+        total = data.setdefault('stages', {}).setdefault(name, {'calls': 0, 'seconds': 0})
+        total['calls'] += sample['calls']
+        total['seconds'] = round(total['seconds'] + sample['seconds'], 6)
     entry = data['commands'].setdefault(command, {'calls': 0, 'seconds': 0})
     entry['calls'] += 1
     entry['seconds'] = round(entry['seconds'] + monotonic() - started, 4)
@@ -1017,15 +1029,18 @@ def record_metrics(run, state, command, started):
               else files.get('reviewed_ledger', files.get('ledger')))
     if latest:
         current = read_json(local_path(run.base, latest))
+        hits = set(data.get('preview_hits', []))
         attempts = set(data['render_attempts'])
         for figure in current['records']:
             fid = figure['figure_id']
             for label, rows in [(fid, figure.get('attempts', []) + figure.get('composite_attempts', [])),
                                 *((f'{fid}:{row["subfigure_id"]}', row['attempts'])
                                   for row in figure.get('subfigures', []))]:
+                hits.update(f"{label}:{r['attempt']}" for r in rows if r.get('preview_reused'))
                 if rows and not rows[-1].get('reused'):
                     attempts.update(f"{label}:{row['attempt']}" for row in rows if not row.get('reused'))
         data['render_attempts'] = sorted(attempts)
+        data['preview_hits'] = sorted(hits)
     for key, names in (('figure_view_files', ('source', 'png', 'review_preview')), ('figure_svgs', ('svg',))):
         data[key] = sorted(set(data[key]) | {row[name] for row in state.get('view_files', [])
                                             for name in names if row.get(name)})
@@ -1034,7 +1049,7 @@ def record_metrics(run, state, command, started):
         signature = sha256(render_path)
         if command != 'visual-review' and all(row['record_sha256'] != signature for row in data['word_renders']):
             visual = state['visual_review']
-            data['word_renders'].append({'record_sha256': signature, 'rendered_pages': visual['page_count'],
+            data['word_renders'].append({'record_sha256': signature, 'rendered_pages': read_json(render_path).get('rasterized_pages', visual['page_count']),
                                          'reused_pages': len(visual['reused_pages']),
                                          'pending_pages': len(visual['pending_page_files'])})
     data['reused_figures'] = state.get('reused_figures', [])
@@ -1047,7 +1062,8 @@ def guarded(run, state, action, *, resumable=False, command):
     started = monotonic()
     snapshot = json.loads(json.dumps(state))
     try:
-        state = action()
+        with measuring() as stages:
+            state = action()
     except Exception as exc:
         failed = snapshot if resumable else state
         if isinstance(exc, ReviewSubmissionError) and exc.ledger is not None and resumable:
@@ -1063,11 +1079,11 @@ def guarded(run, state, action, *, resumable=False, command):
         if not resumable:
             failed.update(status='error', next_action='按 error 信息修复输入后，用新的 run-id 重新运行 pipeline.py run')
         run.save(failed)
-        record_metrics(run, failed, command, started)
+        record_metrics(run, failed, command, started, stages)
         raise
     state.pop('error', None)
     run.save(state)
-    record_metrics(run, state, command, started)
+    record_metrics(run, state, command, started, stages)
     return state
 
 
