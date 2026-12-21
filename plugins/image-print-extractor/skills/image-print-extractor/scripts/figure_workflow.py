@@ -369,7 +369,7 @@ def _validate_key_facts(item, raw_scene, expanded_scene, *, enforce=False):
             for e in comps
         )
         has_plot_data = any(
-            e.get('kind') in {'line', 'polyline', 'curve'} and e.get('object_id') not in {None, 'ax', 'axes'}
+            e.get('kind') in {'line', 'polyline', 'curve', 'data_curve'} and e.get('object_id') not in {None, 'ax', 'axes'}
             for e in raw_els
         )
         if has_quant_axes and has_plot_data and not (understanding.get('data_space') or {}).get('key_points'):
@@ -711,6 +711,20 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
         svg_relative = None
         image_format = 'png'
         check_black_white(png)
+    if 'blank_regions' in item['understanding']:
+        from figure_exam import verify_blanks
+        try:
+            verify_blanks(png or prv, item['understanding'])
+        except ValueError as exc:
+            for artifact in (png, svg, prv, internal_svg):
+                if artifact is not None:
+                    artifact.unlink(missing_ok=True)
+            record['attempts'].append(dict(attempt=attempt, source_sha256=source_hash,
+                                           drawing_method=method, validation_status='render_error',
+                                           error=str(exc)))
+            record.update(state='needs_retry' if attempt < MAX_ATTEMPTS else 'failed',
+                          generated=False, failed=attempt >= MAX_ATTEMPTS, reason=str(exc))
+            return
     entry = {'attempt': attempt, 'image_format': image_format,
              'png_path': png.relative_to(base).as_posix() if png is not None else None,
              'svg_path': svg_relative, 'source_sha256': source_hash,
@@ -1576,6 +1590,9 @@ def complete(ledger, reviews, base, *, font_path=None):
                 raise ValueError(f'插图 {record["figure_id"]} 缺少可交付图像路径')
             block['redraw'] = {k: deepcopy(entry[k]) for k in ('source_sha256', 'drawing_method', 'review')}
             block['redraw']['image_format'] = eff_fmt
+            width = (fdef.get('drawing') or {}).get('target_width_mm') or fdef.get('target_width_mm')
+            if width is not None:
+                block['redraw']['target_width_mm'] = width
             if entry.get('png_sha256'):
                 block['redraw']['png_sha256'] = entry['png_sha256']
             if entry.get('verified_labels'):

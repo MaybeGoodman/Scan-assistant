@@ -36,6 +36,29 @@ def check_dpi(dpi, low=MIN_DPI, high=MAX_DPI):
         raise ValueError(f'DPI must be an integer between {low} and {high}')
 
 
+def scan_info(page, dpi):
+    """Report native resolution only for an unambiguous, single full-page image."""
+    from itertools import islice
+    import math
+    try:
+        objects = list(islice(page.get_objects(), 2))
+        if len(objects) != 1:
+            return {}
+        image = objects[0]
+        width, height = image.get_px_size()
+        matrix = image.get_matrix()
+        if not ((matrix.a == matrix.d == 0) or (matrix.b == matrix.c == 0)):
+            return {}
+        if any(abs(x-y) > .5 for x, y in zip(image.get_bounds(), page.get_bbox())):
+            return {}
+        x = width * 72 / math.hypot(matrix.a, matrix.b)
+        y = height * 72 / math.hypot(matrix.c, matrix.d)
+        native = round(min(x, y), 1)
+        return {'scan_dpi': native, 'upsampled': native < dpi - .5}
+    except (AttributeError, ValueError, RuntimeError, ZeroDivisionError, pdfium.PdfiumError):
+        return {}
+
+
 def prepare(source, output, dpi=DEFAULT_DPI, *, pages=None):
     source, output = Path(source).resolve(), Path(output).resolve()
     check_dpi(dpi)
@@ -63,12 +86,12 @@ def prepare(source, output, dpi=DEFAULT_DPI, *, pages=None):
                 try:
                     filename = f'page-{number:04d}.png'
                     image = bitmap.to_pil()
-                    image.save(output / filename, format='PNG')
+                    image.save(output / filename, format='PNG', compress_level=1)
                     width, height = image.size
                 finally:
                     bitmap.close()
                 entries.append({'page': number, 'image': filename,
-                                'text_candidate': candidate, 'width': width, 'height': height})
+                                'text_candidate': candidate, 'width': width, 'height': height, **scan_info(page, dpi)})
             finally:
                 page.close()
     # Written only after every page succeeds; missing manifest indicates incomplete work.

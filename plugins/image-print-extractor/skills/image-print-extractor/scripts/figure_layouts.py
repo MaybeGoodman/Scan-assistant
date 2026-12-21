@@ -54,7 +54,7 @@ def parallel(spec, facts):
 
 
 def physical(spec, facts):
-    """Single row, bottom lanes. Never infer posts or polarities."""
+    """Single row with non-crossing upper and lower lanes. Never infer posts or polarities."""
     from figure_components import expand_component, PHYSICAL_ELECTRICAL_TYPES
     order = spec['physical']
     objects = {o['id']: o for o in facts['objects']}
@@ -70,18 +70,54 @@ def physical(spec, facts):
         posts.update({ident+'.'+key: xy for key, xy in anchors.items()})
         els.append(el)
     pairs = facts['terminal_connections']
-    if len(pairs) > 16:
+    if not isinstance(pairs, list) or len(pairs) > 16:
         raise ValueError('Too many wires for automatic bottom lanes')
-    for i, pair in enumerate(pairs):
+    # Route shorter intervals inside longer ones, independent of the source list order.
+    # Alternate ends on a single rail cannot be joined on the same side without crossing.
+    routes = []
+    for pair in pairs:
         a, b = (pair['from'], pair['to']) if isinstance(pair, dict) else pair
         if a not in posts or b not in posts:
             raise ValueError('Unknown physical post')
         xa, xb = posts[a][0], posts[b][0]
         if abs(xa-xb) < 5:
             raise ValueError('Ambiguous posts; specify a manual route')
-        lane = 172 + i*16
-        wire(els, a, b, [[xa,lane], [xb,lane]])
-    return dict(width=140+128*(len(order)-1), height=180+16*len(pairs), elements=els, structure=deepcopy(facts))
+        routes.append((min(xa, xb), max(xa, xb), a, b))
+    if len({x for row in routes for x in row[:2]}) != 2*len(routes):
+        raise ValueError('Shared or aligned posts require explicit fan-out')
+    sides = {}
+    for index in range(len(routes)):
+        if index in sides:
+            continue
+        sides[index] = 1
+        pending = [index]
+        while pending:
+            i = pending.pop()
+            lo, hi = routes[i][:2]
+            for j, (left, right, _, _) in enumerate(routes):
+                if lo < left < hi < right or left < lo < right < hi:
+                    if j not in sides:
+                        sides[j] = -sides[i]
+                        pending.append(j)
+                    elif sides[i] == sides[j]:
+                        raise ValueError('Crossing wires require an explicit route')
+    offset = 16 * list(sides.values()).count(-1)
+    for el in els:
+        el['at'][1] += offset
+    lanes = {1: [], -1: []}
+    for i in sorted(sides, key=lambda j: routes[j][1]-routes[j][0]):
+        lo, hi, a, b = routes[i]
+        side = sides[i]
+        levels = lanes[side]
+        level = next((k for k, spans in enumerate(levels)
+                      if all(hi+5 < l or r+5 < lo for l, r in spans)), len(levels))
+        if level == len(levels):
+            levels.append([])
+        levels[level].append((lo, hi))
+        lane = offset + (172 if side == 1 else 8) + side*16*level
+        wire(els, a, b, [[posts[a][0], lane], [posts[b][0], lane]])
+    return dict(width=140+128*(len(order)-1), height=offset+180+16*len(lanes[1]),
+                elements=els, structure=deepcopy(facts))
 
 
 def graph(spec, facts):
@@ -95,9 +131,12 @@ def graph(spec, facts):
     covered = {point['element_id'] for point in facts['data_space']['key_points']}
     if covered != {plot['id'] for plot in curves}:
         raise ValueError('Record independent key points for every curve')
+    if any(guide not in [p['point'] for p in facts['data_space']['key_points']]
+           for guide in axes.get('guides', [])):
+        raise ValueError('Guides require source key points')
     x0, x1 = axes['x_range']
     y0, y1 = axes['y_range']
-    if x0 != 0 or y0 != 0:
+    if (x0 != 0 or y0 != 0) and 'data_ticks' not in axes:
         raise ValueError('Automatic axes require a true origin at (0,0); use an explicit scene')
     if not x0 < x1 or not y0 < y1:
         raise ValueError('Invalid plot ranges')
@@ -105,6 +144,8 @@ def graph(spec, facts):
                      params={**axes, 'length':[300,180]})]
     for plot in curves:
         ident = plot['id']
+        if 'markers' in plot and plot['markers'] != 'dot':
+            raise ValueError('Unsupported marker')
         if set(plot) == {'id', 'coefficients'}:
             coeffs = plot['coefficients']
             if not isinstance(coeffs, list) or not 1 <= len(coeffs) <= 4:
@@ -116,7 +157,7 @@ def graph(spec, facts):
                 for c in coeffs:
                     y = y*x+c
                 points.append([x,y])
-        elif set(plot) == {'id', 'points'}:
+        elif set(plot) - {'markers'} == {'id', 'points'}:
             points = plot['points']
         else:
             raise ValueError('Use points or coefficients for each plot')
@@ -127,4 +168,6 @@ def graph(spec, facts):
         if any(right[0] <= left[0] for left,right in zip(points,points[1:])):
             raise ValueError('Function abscissas must increase')
         elements.append(dict(id=ident, object_id=ident, kind='data_curve', axes='ax', points=points))
-    return dict(width=400, height=265, structure=deepcopy(facts), elements=elements)
+        if 'markers' in plot:
+            elements[-1]['markers'] = plot['markers']
+    return dict(width=425 if 'data_ticks' in axes else 400, height=265, structure=deepcopy(facts), elements=elements)

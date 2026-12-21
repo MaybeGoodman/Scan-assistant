@@ -16,6 +16,18 @@ def escape(text):
     return html.escape(text).replace('\n', '<br>')
 
 
+def column_ratios(block):
+    """Relative source widths, independent of Word page and browser viewport."""
+    weights = block.get('column_weights')
+    if weights is None:
+        return None
+    if (not isinstance(weights, list) or len(weights) != block['cols']
+            or any(type(w) is not int or not 1 <= w <= 10000 for w in weights)):
+        raise ValueError('column_weights must contain one positive integer per column (max 10000)')
+    total = sum(weights)
+    return [w / total for w in weights]
+
+
 def table_html(block, *, validate_chemistry=False):
     rows, cols = block['rows'], block['cols']
     if any(type(v) is not int or not 1 <= v <= 1000 for v in (rows, cols)):
@@ -36,7 +48,11 @@ def table_html(block, *, validate_chemistry=False):
         starts[r, c] = f'<td rowspan="{rs}" colspan="{cs}">{escape(plain_source(cell, validate_chemistry=validate_chemistry))}</td>'
     if len(occupied) != rows * cols:
         raise ValueError('Every cell, including blanks, must be explicit')
-    return '<table border="1" cellspacing="0" cellpadding="6">' + ''.join(
+    ratios = column_ratios(block)
+    columns = ''
+    if ratios:
+        columns = '<colgroup>' + ''.join(f'<col style="width:{r*100:.5f}%">' for r in ratios) + '</colgroup>'
+    return '<table border="1" cellspacing="0" cellpadding="6">' + columns + ''.join(
         '<tr>' + ''.join(starts.get((r, c), '') for c in range(cols)) + '</tr>'
         for r in range(rows)) + '</table>'
 

@@ -23,6 +23,10 @@ python <skill-dir>/scripts/render_pdf_region.py input.pdf --page 3 --box 100 200
 
 `--box` 为 `--base-dpi` 渲染图（即 pages.json 中对应 PNG）上的像素坐标。
 
+同页多个疑点在同一次命令中重复 `--box ... --output ...`，按出现顺序配对，输出路径不能重复。每页只渲染一次。单张铺满整页的照片可有 scan_dpi 和 upsampled。后者为 true 时，放大只能辅助观察，不能据此确认原图没有的细节。没有该字段时按未知处理。
+
+对原图中明显不等宽的表格，按原列从左到右记录 column_weights 正整数数组，每列 1–10000，例如 [9,66,25]。Word 和 HTML 共用此比例，合并前的列数须与数组长度一致。原字段省略时沿用默认排版。插图 target_width_mm 必须为正数，Word 仍按可用版心限制尺寸。
+
 依赖 `pypdfium2`、Pillow；所有脚本依赖列于技能内 `requirements.txt`，只按当前模式需要安装。脚本不是 OCR，不判断手写或水印。`pages.json` 的 `text_candidate` 只能辅助定位，不能直接作为最终正文：扫描 PDF 可能没有文本层，有文本层也可能错误、含手写识别或水印。
 
 用户已确认插图方式时，在正式逐页查看时同时记录 `figure_id`、原 PDF 页码和页面像素框 `source_bbox`，用 `crop_png.py` 从当前完整页面 PNG 一次裁出原尺寸图件。确认方式尚未明确时，轻量预扫描只记有无插图及大致组数，正式读取仍用默认 200 DPI 整页及按需局部放大。保存的原图裁片和后续初审候选均以原尺寸对照。
