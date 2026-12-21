@@ -23,11 +23,11 @@ def _logs(path):
                     yield row
 
 
-def summarize_host(path, host):
-    if not path:
+def summarize_host(path, host, *, rows=None):
+    if not path and rows is None:
         return dict.fromkeys((*TOKEN_FIELDS, 'model_calls', 'wall_seconds'), UNAVAILABLE)
     records, totals, durations = {}, {}, {}
-    for row in _logs(path):
+    for row in (_logs(path) if rows is None else rows):
         if host == 'codex':
             payload = row.get('payload', {})
             if row.get('type') == 'event_msg' and payload.get('type') == 'token_count':
@@ -69,7 +69,7 @@ def summarize_host(path, host):
     result = {}
     for field in TOKEN_FIELDS:
         values = [row.get(field) for row in rows]
-        result[field] = sum(values) if values and all(type(value) is int for value in values) else UNAVAILABLE
+        result[field] = sum(values) if values and all(type(value) is int and value >= 0 for value in values) else UNAVAILABLE
     result['model_calls'] = len(records) if host != 'codex' and records else UNAVAILABLE
     if durations:
         stages = {}
