@@ -4,6 +4,7 @@ The host detects/classifies/understands images and compares the real outputs.
 This module neither performs OCR nor calls an image/vision service.
 """
 import argparse
+from exam_trace import timed
 from figure_recipes import materialize, blend_overlay
 from figure_accel import stage, remember, restore, cache_root
 import shutil
@@ -487,6 +488,7 @@ def _accepted_attempt(record, key='attempts'):
     return None
 
 
+@timed('candidate')
 def _generate_or_reuse(item, record, figure, base, output_dir, font_path, renderer, reuse=None, *,
                        image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
     sid = item.get('subfigure_id')
@@ -761,6 +763,7 @@ def _verify_untouched_subfigures(base, prev, new):
                                  new_ras, new['subfigure_regions'], ids)
 
 
+@timed('compose')
 @stage("composition")
 def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow_hw, font_path, *,
                             reuse=None, renderer=None, image_format='svg', preview_dir=None,

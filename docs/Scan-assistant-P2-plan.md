@@ -1,6 +1,6 @@
 # Scan Assistant · P2 优化开发规划
 
-规划基线为 [1.6.2 / f46382b](https://github.com/MaybeGoodman/Scan-assistant/commit/f46382bf0dbf416969ec6b65e380ad799cb77a33)。本文细化[原路线图第五节](Scan-assistant-P0-roadmap.md)，供开发排期使用。功能仍以[主需求](REQUIREMENTS.md)为准。下文的版本、字段、阈值均为建议，尚未启用。
+规划基线为 [1.6.2 / f46382b](https://github.com/MaybeGoodman/Scan-assistant/commit/f46382bf0dbf416969ec6b65e380ad799cb77a33)。本文细化[原路线图第五节](Scan-assistant-P0-roadmap.md)，供开发排期使用。功能仍以[主需求](REQUIREMENTS.md)为准。[P2.1 实施与验证范围](Scan-assistant-P21.md)另列，其余阶段为规划。
 
 ## 1. 要解决的实际问题
 

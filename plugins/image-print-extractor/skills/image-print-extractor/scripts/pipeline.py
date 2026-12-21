@@ -10,6 +10,7 @@ if __name__ == '__main__':
     guard_cli()
 
 from figure_accel import stage, measuring
+import exam_trace
 import json
 from pathlib import Path
 import re
@@ -547,7 +548,7 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
                 output_mode='original', chemistry_format='native',
                 paste_target='axmath', blank_latex='underline', reuse_from=None,
                 visual_review=False, renderer=None, dpi=200, reuse_render_from=None,
-                clean_fallback=False):
+                clean_fallback=False, trace_figures=False, inventory_path=None):
     from figure_drawing import normalize_image_format
     candidates = Path(candidates).resolve()
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
@@ -595,6 +596,11 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
                          'paste_target': paste_target, 'blank_latex': blank_latex},
              'inputs': {'candidates': rel(run.base, candidates), 'candidates_sha256': sha256(candidates), **origin},
              'status': 'running', 'step': 'select', 'attempt': 0, 'files': {}}
+    if inventory_path is not None:
+        state['options']['exam_inventory'] = exam_trace.inventory(
+            read_json(inventory_path), origin['source_sha256'], origin.get('source_page_count'))
+    if trace_figures or inventory_path is not None:
+        state["options"]["trace_figures"] = True
     run.work.mkdir(parents=True)
     run.save(state)
     return guarded(run, state, lambda: _run(run, state, candidates), command='run')
@@ -626,6 +632,7 @@ def _run(run, state, candidates):
                     image_format=options.get('image_format', 'svg'))
     if decision['status'] == 'awaiting_confirmation':
         raise ValueError(decision['prompt'])
+    exam_trace.planned(document, decision)
     options['auto_format'] = options['image_format'] == 'auto'
     options['image_format'] = decision['image_format']
     text_output = run.at('text-reviewed.json')
@@ -1027,6 +1034,7 @@ def record_metrics(run, state, command, started, stages):
     files = state['files']
     latest = (files.get('ledger') if state['status'] == 'awaiting_review'
               else files.get('reviewed_ledger', files.get('ledger')))
+    current = None
     if latest:
         current = read_json(local_path(run.base, latest))
         hits = set(data.get('preview_hits', []))
@@ -1055,8 +1063,10 @@ def record_metrics(run, state, command, started, stages):
     data['reused_figures'] = state.get('reused_figures', [])
     data['redrawn_figures'] = state.get('redrawn_figures', [])
     replace_atomic(path, data)
+    exam_trace.record(run, state, command, current, monotonic() - started)
 
 
+@exam_trace.observe
 def guarded(run, state, action, *, resumable=False, command):
     """Record failures in the state file. review/retry failures keep the resumable status."""
     started = monotonic()
@@ -1110,6 +1120,8 @@ def main():
     p.add_argument('candidates')
     p.add_argument('--source', required=True, help='Original attachment (PDF or image) the candidates came from')
     p.add_argument('--run-id', required=True)
+    p.add_argument('--inventory', help='Independent, source-bound exam inventory (implies --trace-figures)')
+    p.add_argument('--trace-figures', action='store_true', help='Record local figure events for exam_report.py')
     p.add_argument('--scope', choices=sorted(SCOPES), default='main')
     p.add_argument('--preserve', action='append', choices=sorted(CATEGORIES), default=[])
     p.add_argument('--include-handwriting', action='store_true')
@@ -1183,7 +1195,8 @@ def main():
             state = run_command(args.candidates, args.run_id, source=args.source, scope=args.scope, preserve=args.preserve,
                                 include_handwriting=args.include_handwriting, image_mode=args.image_mode, redraw_strategy=args.redraw_strategy,
                                 image_format=args.image_format, image_fallback=args.image_fallback,
-                                clean_fallback=args.clean_fallback,
+                                clean_fallback=args.clean_fallback, trace_figures=args.trace_figures,
+                                inventory_path=args.inventory,
                                 disallow_handwriting_fallback=args.disallow_handwriting_fallback,
                                 fmt=args.format, word_confirmed=args.word_confirmed, font=args.font,
                                 output=args.output, output_mode=args.output_mode,
