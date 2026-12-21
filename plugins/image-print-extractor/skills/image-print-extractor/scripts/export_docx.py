@@ -1,6 +1,7 @@
 """Export reviewed blocks to real DOCX after explicit Word confirmation."""
 import argparse
 import json
+import math
 import re
 from pathlib import Path
 from docx import Document
@@ -14,7 +15,7 @@ from docx.oxml.shape import CT_Inline
 from docx.shape import InlineShape
 from PIL import Image
 from _common import CHEMISTRY_FORMATS, read_json
-from export_page import figure_assets, table_html
+from export_page import column_ratios, figure_assets, table_html
 from content_blocks import parts, check_word_text, reviewed_blocks
 from formulas import FormulaError, to_omml, validate_latex, node
 from questions import DRAFT_NOTICE, MODES, delivery_status, project, review_items, student_leak_strings
@@ -251,8 +252,13 @@ def export_docx(source, output, *, word_confirmed=False, report_path=None, outpu
             table = document.add_table(rows=block['rows'], cols=block['cols'])
             table.style = 'Table Grid'
             table.autofit = False
-            for column in table.columns:
-                column.width = int(max_width / block['cols'])
+            ratios = column_ratios(block)
+            for col, column in enumerate(table.columns):
+                column.width = int(max_width * ratios[col]) if ratios else int(max_width / block['cols'])
+            if ratios:
+                for row in table.rows:
+                    for col, cell in enumerate(row.cells):
+                        cell.width = table.columns[col].width
             for cell_index, item in enumerate(block['cells']):
                 r, c = item['row'], item['col']
                 rs, cs = item.get('rowspan', 1), item.get('colspan', 1)
@@ -271,10 +277,14 @@ def export_docx(source, output, *, word_confirmed=False, report_path=None, outpu
                 or redraw_fmt in {'svg', 'both'}
                 or fig_proc_fmt in {'svg', 'both'}
             )
+            target_mm = (block.get('redraw') or {}).get('target_width_mm', block.get('target_width_mm'))
+            if target_mm is not None and (type(target_mm) not in (float, int)
+                                          or not math.isfinite(target_mm) or target_mm <= 0):
+                raise ValueError('Invalid target_width_mm')
             if use_svg:
                 shape, paragraph = _add_svg_picture(
                     document, svg, max_width, max_height,
-                    target_width_mm=(block.get('redraw') or {}).get('target_width_mm') or block.get('target_width_mm'),
+                    target_width_mm=target_mm,
                 )
             else:
                 with Image.open(image) as pixels:
@@ -284,7 +294,8 @@ def export_docx(source, output, *, word_confirmed=False, report_path=None, outpu
                 # Honour the PNG's own resolution (300 dpi redraws would otherwise be
                 # sized as 96 dpi and overflow); missing or implausible values fall back to 96.
                 dpi = float(dpi) if isinstance(dpi, (int, float)) and 72 <= dpi <= 1200 else 96.0
-                display_width = min(max_width, int(max_height * width / height), int(Cm(width / dpi * 2.54)))
+                natural = Cm(target_mm / 10) if target_mm else Cm(width / dpi * 2.54)
+                display_width = min(max_width, int(max_height * width / height), int(natural))
                 shape = document.add_picture(str(image), width=display_width)
                 paragraph = document.paragraphs[-1]
             if 'redraw' in block:

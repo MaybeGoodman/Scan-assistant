@@ -50,6 +50,12 @@ def materialize(document, *, isolate=False):
                     scene = parallel(spec, facts)
                 elif set(spec) == {'physical'} and item.get('figure_type') == 'circuit':
                     scene = physical(spec, facts)
+                elif set(spec) == {'pulley_pair'} and item.get('figure_type') in ('force', 'motion'):
+                    from figure_exam import pulley_pair
+                    scene = pulley_pair(spec, facts)
+                elif set(spec) == {'bars'} and item.get('figure_type') == 'coordinates':
+                    from figure_exam import bars
+                    scene = bars(spec, facts)
                 elif set(spec) == {'axes', 'plots'} and item.get('figure_type') in ('function', 'coordinates'):
                     scene = graph(spec, facts)
                 elif 'template' in spec and set(spec) <= {'template', 'params'}:

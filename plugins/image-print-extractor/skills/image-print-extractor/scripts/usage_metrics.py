@@ -1,6 +1,7 @@
 """Summarize local pipeline counts and host usage from an explicitly provided JSONL log."""
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -37,10 +38,16 @@ def summarize_host(path, host):
         message = row.get('message', {}) if host == 'claude' else row
         identifier = message.get('id' if host == 'claude' else 'request_id')
         usage = message.get('usage')
+        if host == 'normalized' and identifier and 'seconds' in row:
+            seconds = row['seconds']
+            if type(seconds) not in (float, int) or not math.isfinite(seconds) or seconds < 0:
+                raise ValueError('Invalid host duration')
+            label = row.get('stage') or durations.get(identifier, ('model',))[0]
+            durations[identifier] = (label, seconds)
+            # Image calls may not return token counts. Include them without assuming zero.
+            records.setdefault(identifier, {})
         if identifier and isinstance(usage, dict):
             records.setdefault(identifier, {}).update(usage)
-            if host == 'normalized' and type(row.get('seconds')) in (float, int) and row['seconds'] >= 0:
-                durations[identifier] = (row.get('stage', 'model'), row['seconds'])
 
     def normalized(usage):
         if host == 'claude':

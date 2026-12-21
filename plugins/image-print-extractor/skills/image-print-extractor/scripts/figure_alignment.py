@@ -28,6 +28,7 @@ def align(scene, layer, bw, font):
             raise ValueError('Arrow too short for the requested anchor search')
         dx, dy = (tx-x)/length, (ty-y)/length
         limit = math.ceil(radius*max(scale, sy))
+        hit, gap = None, 0
         for j in range(limit, -limit-1, -1):
             d = radius*j/limit
             pos = [x+d*dx, y+d*dy]
@@ -37,11 +38,17 @@ def align(scene, layer, bw, font):
             if bw.getpixel((px, py)) <= 100:
                 if j == limit:
                     raise ValueError('Anchor search starts in ink; narrow the source region')
-                line['points'][0] = pos
-                anchors.append(pos)
-                break
-        else:
+                if hit is None:
+                    hit = pos
+                elif gap >= 2:
+                    raise ValueError('Ambiguous registration contours; narrow the radius or set an anchor')
+                gap = 0
+            elif hit is not None:
+                gap += 1
+        if hit is None:
             raise ValueError('No registration ink near the selected arrow')
+        line['points'][0] = hit
+        anchors.append(hit)
 
     # Meaning and identity are fixed. The host only authorizes alternate label locations.
     for name, choices in layer.get('label_positions', {}).items():

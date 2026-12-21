@@ -1396,6 +1396,11 @@ def c_phys_resistor(p, q):
 
 
 def c_axes(p, q):
+    if 'data_ticks' in q:
+        from figure_exam import measured_axes
+        return measured_axes(p, q)
+    if any(key in q for key in ('grid_step', 'guides', 'decimals', 'frame_ticks')):
+        raise ValueError('Specify data_ticks with measured axes')
     size = q.get('length', [160, 110])
     width, height = pt(size, 'axes.length')
     if width <= 0 or height <= 0:
@@ -1547,7 +1552,7 @@ COMPONENTS = {
     'dropper': (c_dropper, {'filled_bulb'}, UPRIGHT),
     'axes': (c_axes, {'length', 'x_label', 'y_label', 'x_label_pos', 'y_label_pos', 'origin_label',
                       'x_ticks', 'y_ticks', 'x_range', 'y_range', 'x_major', 'y_major', 'x_minor', 'y_minor',
-                      'plot_width', 'plot_height', 'grid'}, FIXED),
+                      'plot_width', 'plot_height', 'grid', 'data_ticks', 'guides', 'grid_step', 'decimals', 'frame_ticks'}, FIXED),
     # Physical electrical apparatus (V1.1 Section 4.2 / 1.4.0)
     'phys_meter': (c_phys_meter, {'kind', 'ranges', 'major_ticks', 'minor_ticks', 'mid_ticks', 'show_scale_numbers',
                                   'needle', 'needle_range', 'terminals'}, FIXED),

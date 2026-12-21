@@ -11,9 +11,11 @@
 
 插件包含两个技能：`image-print-extractor`（原题提取）和 `similar-question-generator`（同类题生成）。两者共用同一组脚本。
 
-## 1.6.1 候选版本
+## 1.6.2 候选版本
 
-新增[支路电路、端子接线、数据曲线和宿主图片标注定位](docs/Scan-assistant-P1-refinement.md)。已接入单图自动选格式、宿主底图加精确标注、同题模板、串联电路简写、四冲程等组件、预检图件复用和页面增量渲染。详见 [P1 开发与验收说明](docs/Scan-assistant-P1.md)。工作目录内的 .scan-preflight 为内部缓存，不能作为学生版交付。
+[真卷测试与 P1 收尾记录](docs/Scan-assistant-P1-exams.md)涵盖同页多区域放大、定量图、实验图留白、表格列宽和 Word 图片尺寸。
+
+已有[支路电路、端子接线、数据曲线和宿主图片标注定位](docs/Scan-assistant-P1-refinement.md)。已接入单图自动选格式、宿主底图加精确标注、同题模板、串联电路简写、四冲程等组件、预检图件复用和页面增量渲染。详见 [P1 开发与验收说明](docs/Scan-assistant-P1.md)。工作目录内的 .scan-preflight 为内部缓存，不能作为学生版交付。
 
 ## 安装
 
@@ -68,7 +70,7 @@ Codex 中上传图片后输入：
 
 ## 更新
 
-Codex：已从此 GitHub 来源安装的用户先运行 `codex plugin marketplace upgrade scan-assistant` 刷新来源，再在插件目录更新或重新安装“图片印刷体提取”，并开启新任务。当前候选版本为 `1.6.1`，见[更新记录](CHANGELOG.md)。
+Codex：已从此 GitHub 来源安装的用户先运行 `codex plugin marketplace upgrade scan-assistant` 刷新来源，再在插件目录更新或重新安装“图片印刷体提取”，并开启新任务。当前候选版本为 `1.6.2`，见[更新记录](CHANGELOG.md)。
 
 Claude：添加市场时开启“自动同步”即可随仓库更新；Claude Code 用户运行 `claude plugin marketplace update scan-assistant` 后重新安装或更新插件。
 
