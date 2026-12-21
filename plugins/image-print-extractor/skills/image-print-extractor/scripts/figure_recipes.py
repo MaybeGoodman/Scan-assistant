@@ -1,5 +1,6 @@
 """Small declarative drawings with independent source facts and explicit template overrides."""
 from copy import deepcopy
+from figure_layouts import graph, parallel, physical
 
 
 def series_loop(recipe, facts):
@@ -45,6 +46,12 @@ def materialize(document, *, isolate=False):
                     raise ValueError('recipe requires source facts and cannot override another drawing')
                 if set(spec) == {'series'} and item.get('figure_type') == 'circuit':
                     scene = series_loop(spec, facts)
+                elif set(spec) == {'parallel'} and item.get('figure_type') == 'circuit':
+                    scene = parallel(spec, facts)
+                elif set(spec) == {'physical'} and item.get('figure_type') == 'circuit':
+                    scene = physical(spec, facts)
+                elif set(spec) == {'axes', 'plots'} and item.get('figure_type') in ('function', 'coordinates'):
+                    scene = graph(spec, facts)
                 elif 'template' in spec and set(spec) <= {'template', 'params'}:
                     scene = deepcopy(templates.get(spec['template']))
                     if not scene or 'structure' in scene:
@@ -58,7 +65,7 @@ def materialize(document, *, isolate=False):
                 else:
                     raise ValueError('Unknown figure recipe')
                 item['drawing'] = {'scene': scene}
-            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            except (KeyError, TypeError, ValueError, AttributeError, IndexError, ArithmeticError) as exc:
                 if not isolate:
                     raise
                 item['drawing'] = {'recipe_error': str(exc)}
@@ -79,20 +86,23 @@ def blend_overlay(path, output, drawing, facts, width_mm, font):
         raise ValueError('Overlay background changed; recheck registration')
     scene = layer['scene']
     truth = facts.get('overlay_facts')
-    anchors = layer.get('anchors')
-    if not isinstance(truth, dict) or not truth.get('objects') or not isinstance(anchors, list) or not anchors:
+    anchors = list(layer.get('anchors') or [])
+    if not isinstance(truth, dict) or not truth.get('objects') or not (anchors or layer.get('snap')):
         raise ValueError('Missing overlay facts or registration anchors')
     w, h = scene['width'], scene['height']
     if not (50 <= w <= 1200 and 50 <= h <= 1200) or 'fit' in scene:
         raise ValueError('Overlay requires a fixed canvas')
-    expanded = expand_scene(scene, understanding=truth, font_path=font)
-    rd = check_print_readability(expanded, _expanded=True, target_width_mm=width_mm, font_path=font)
-    if not rd['ok']:
-        raise ValueError('; '.join(rd['issues']))
     with Image.open(path) as original:
         bw = original.convert('L')
     if abs((bw.width / bw.height) / (w / h) - 1) > .005:
         raise ValueError('Overlay aspect ratio mismatch')
+    from figure_alignment import align
+    scene, resolved = align(scene, layer, bw, font)
+    anchors.extend(resolved)
+    expanded = expand_scene(scene, understanding=truth, font_path=font)
+    rd = check_print_readability(expanded, _expanded=True, target_width_mm=width_mm, font_path=font)
+    if not rd['ok']:
+        raise ValueError('; '.join(rd['issues']))
     # Registration points must touch a real overlay endpoint as well as background ink.
     points = [pt for el in expanded['elements'] for pt in el.get('points', [])]
     points.extend(el['at'] for el in expanded['elements'] if 'at' in el)
@@ -115,4 +125,6 @@ def blend_overlay(path, output, drawing, facts, width_mm, font):
     except Exception:
         output.unlink(missing_ok=True)
         raise
+    expanded['registration'] = dict(anchors=anchors, labels={
+        el['id']: el['at'] for el in scene['elements'] if el['kind'] == 'label'})
     return expanded

@@ -666,7 +666,8 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
             if internal_svg is not None:
                 hashes['internal_svg_sha256'] = hashes.pop('svg_sha256')
             check_target = png or prv
-            if check_target is not None:
+            # restore() checks every bitmap and verifies identical bytes after copying.
+            if check_target is not None and not hashes.get('preview_reused'):
                 check_black_white(check_target)
         except (ValueError, KeyError, TypeError) as exc:
             for cleanup in (png, svg, prv, internal_svg):
@@ -689,7 +690,15 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
         check_black_white(generated)
         png.parent.mkdir(parents=True, exist_ok=True)
         if 'overlay' in drawing:
-            expanded = blend_overlay(generated, png, drawing, item['understanding'], print_width_mm, font_path)
+            try:
+                expanded = blend_overlay(generated, png, drawing, item['understanding'], print_width_mm, font_path)
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError) as exc:
+                record['attempts'].append(dict(attempt=attempt, source_sha256=source_hash,
+                                               drawing_method='hybrid', validation_status='render_error',
+                                               error=str(exc), background_sha256=sha256(generated)))
+                record.update(state='needs_retry' if attempt < MAX_ATTEMPTS else 'failed',
+                              generated=False, failed=attempt >= MAX_ATTEMPTS, reason=str(exc))
+                return
             verified_labels = _verified_labels_from_scene(expanded)
             method = 'hybrid'
         else:
@@ -697,6 +706,8 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
                 stream.write(generated.read_bytes())
             method = 'generative'
         hashes = {'png_sha256': sha256(png), 'background_sha256': sha256(generated)}
+        if method == 'hybrid':
+            hashes['registration'] = expanded['registration']
         svg_relative = None
         image_format = 'png'
         check_black_white(png)

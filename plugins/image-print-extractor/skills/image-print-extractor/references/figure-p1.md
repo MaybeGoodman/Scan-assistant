@@ -4,7 +4,7 @@
 
 ### 串联电路
 
-先从原图独立读取器件、状态及连接方向。可用 drawing.recipe.series 描述单环串联布局，按从左到右顺序放置 2–8 个元件，程序补齐下方回线。每个元件从 a 端进、b 端出。若实际接线方向不符，直接使用原有 scene。并联、换向、复杂支路及实物电路仍须显式描述。
+先从原图独立读取器件、状态及连接方向。可用 drawing.recipe.series 描述单环串联布局，按从左到右顺序放置 2–8 个元件，程序补齐下方回线。每个元件从 a 端进、b 端出。若实际接线方向不符，直接使用原有 scene。其他电路见下方布局规则。
 
 ```json
 {
@@ -49,8 +49,8 @@
 适合主体外形复杂、方向和标注必须准确的教学插画。先让宿主生成不带文字和箭头的白底主体。规范化后以实际 PNG 为基准，不把精确技术图改报为插画。
 
 1. 在 understanding.overlay_facts 中记录叠加层独立事实，至少包含 objects。箭头、文字和几何关系沿用 scene 的校验规则。
-2. drawing.generated_png 指定宿主底图。drawing.overlay 包含 background_sha256、anchors 和 scene。哈希取规范化底图的实际 SHA-256。
-3. scene 采用固定宽高，宽高比与底图误差不超过 0.5%，不使用自动裁边。anchors 为场景坐标对数组，至少一个点，必须同时落在叠加图元的控制点或文字定位点及底图墨线附近。
+2. drawing.generated_png 指定宿主底图。drawing.overlay 包含 background_sha256、scene 及 anchors 或 snap。哈希取规范化底图的实际 SHA-256。
+3. scene 采用固定宽高，宽高比与底图误差不超过 0.5%，不使用自动裁边。手动 anchors 与自动 snap 合计至少一个点，手动点为场景坐标对，必须同时落在叠加图元的控制点或文字定位点及底图墨线附近。
 4. 通过校验后以深色优先合成为 PNG。逐图核对遮挡、方向、印刷尺寸、文字对齐和原图含义。底图变化、锚点失配、标注过小都不得直接通过。该功能不能自动识别底图中的所有器材。
 5. 例如，底图为 800×600，叠加层为 400×300，箭头起点 [230,150] 对应底图 [460,300]。
 
@@ -78,3 +78,12 @@ python figure_components.py preflight source.json --print-target word --output-d
 ```
 
 确认解析只接受已有记录能证实的一致重复选项。未确认的额外选项保持原有检查。normalized 宿主 JSONL 可提供 request_id、usage、stage 和 seconds，重复请求按 ID 去重。嵌套本地阶段计时不可直接累加，宿主调用累计时间也不等于墙钟时间。
+
+## 补充布局与校验
+
+- 电路简写 `{"parallel":[["E","S"],["A"],["B"]]}` 将各行从左至右跨接 L、R 母线。源图 objects 须另含 L、R 两个 node 及所有器件，connections 逐条列出各行首尾与母线、行内器件的连接。支持 3–6 行、每行 1–5 个器件。仅适合各行 a 端在左、b 端在右的结构。
+- 实物简写 `{"physical":["E","S","A"]}` 按顺序排 2–7 个实物组件，另录 connections 和 terminal_connections，例如 `[["E.b","S.a"],["S.b","A.a"],["A.b","E.a"]]`。先短线后外圈回线，最多 16 对。过密、换向、交叉难辨或无法满足打印尺寸用显式 scene。
+- function 或 coordinates 的 recipe 可用 `{"axes":{"x_range":[0,4],"y_range":[0,16],"x_major":1,"y_major":4},"plots":[{"id":"f","coefficients":[1,0,0]}]}`。objects 含 ax（axes）及 f（curve），在 understanding.data_space.key_points 独立记录如 `[{"element_id":"f","point":[2,4]}]`。系数从高次到常数，最高三次。实测数据改用 points，横坐标严格递增。每图最多 8 条曲线。简写只适用于两轴均从 0 开始的第一象限。其他象限、非函数曲线、间断或越界时用显式 scene。
+- lens 的 style 为 convex 或 concave。lever 的 pivot 为从左端算起的支点比例。electrolytic_cell 的 liquid 为液位比例，left_end、right_end 为局部纵坐标，向下为正。按原图记录 left_immersed、right_immersed 或洗气瓶的 in_immersed、out_immersed。保留题设错误。
+- 混合图 overlay 可用 `"snap":[{"id":"line","radius":14}]`。仅对带末端箭头的直线沿轴在预估起点前后搜索，半径大于 0 且不超过 24 个场景单位。先核对目标和方向，附近有无关墨线时改用手动锚点。`"label_positions":{"force":[[510,248]]}` 按图元 id 指定最多 16 个备选位置。先试原位，再按序避让，核对 attempts 中 registration 与实际预览。若失败只修正该图。
+- LibreOffice 预览提示比较符号时，逐项比对原式和页面，字形错误不能判定通过。

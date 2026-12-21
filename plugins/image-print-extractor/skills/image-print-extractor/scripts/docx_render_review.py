@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 from _common import read_json, replace_atomic, sha256
 
@@ -270,6 +270,21 @@ def structure_report(source):
     return {'status': 'FAIL' if problems else 'PASS', 'problems': problems}
 
 
+def comparison_warnings(source):
+    """Flag possible symbol-font substitution without changing the OMML or preview."""
+    from lxml import etree
+    try:
+        with ZipFile(source) as package:
+            root = etree.fromstring(package.read('word/document.xml'),
+                                    parser=etree.XMLParser(resolve_entities=False, no_network=True))
+    except (BadZipFile, KeyError, OSError, etree.XMLSyntaxError):
+        return ['无法读取正文公式，请核对预览中的比较符号。']
+    count = sum((el.text or '').count('>') + (el.text or '').count('<')
+                for el in root.iter('{http://schemas.openxmlformats.org/officeDocument/2006/math}t'))
+    return ([f'正文公式含 {count} 个大于号或小于号。LibreOffice 预览可能替换字形，请对照原式逐项检查。']
+            if count else [])
+
+
 def render_review(source, ledger, *, renderer=None, dpi=200, previous=None, timeout=180,
                   structure=None):
     """Fingerprint pages and render changed pages, persist a ledger, and expose full PNGs for pending pages."""
@@ -305,6 +320,11 @@ def render_review(source, ledger, *, renderer=None, dpi=200, previous=None, time
             import pypdfium2 as pdfium
             environment = {'renderer': renderer, **engine, 'fonts_sha256': _font_fingerprint(),
                            'pypdfium2': version('pypdfium2'), 'pdfium': str(pdfium.PDFIUM_INFO), 'dpi': dpi}
+            if renderer == 'libreoffice':
+                warnings = comparison_warnings(source)
+                if warnings:
+                    record['warnings'] = warnings
+                    environment['comparison_review'] = 1
             pages = _pdf_pages(pdf, temporary, dpi, history, environment)
             record['rasterized_pages'] = sum(not row.get('skipped_raster') for row in pages)
             if sha256(source) != digest_before:
@@ -374,7 +394,8 @@ def submit_reviews(ledger, reviews):
 
 
 def review_template(record):
-    return {'input_sha256': record['input_sha256'], 'environment': record.get('environment'),
+    return {**({'warnings': record['warnings']} if record.get('warnings') else {}),
+            'input_sha256': record['input_sha256'], 'environment': record.get('environment'),
             'reviews': [dict({key: row[key] for key in PAGE_FIELDS}, review_status=None,
                              reviewed_by='host_vision', notes=[], path=row['path'])
                         for row in record['pages'] if not _approved(row)]}
@@ -385,6 +406,7 @@ def summary(record):
             'reused_pages': [row['page_no'] for row in record['pages'] if row.get('reused')],
             'pending_page_files': [row['path'] for row in record['pages'] if not _approved(row)],
             'structure': record['structure']['status'],
+            **({'warnings': record['warnings']} if record.get('warnings') else {}),
             **({'reason': record['reason']} if 'reason' in record else {})}
 
 

@@ -324,6 +324,51 @@ def liquid_level(q, what):
     return value
 
 
+def c_lens(p, q):
+    style = q.get('style', 'convex')
+    if style not in ('convex', 'concave'):
+        raise ValueError('lens.style must be convex or concave')
+    for side in (-1, 1):
+        path = []
+        for y in range(-42, 43, 2):
+            depth = (1 - (y / 42)**2)
+            width = 1 + 10*depth if style == 'convex' else 12 - 8*depth
+            path.append((side*width, y))
+        p.line('left' if side < 0 else 'right', *path)
+    end = 1 if style == 'convex' else 12
+    for y, name in [(-42, 'top'), (42, 'bottom')]:
+        p.line(name, (-end, y), (end, y))
+    p.terminals.update(center=(0, 0), top=(0, -42), bottom=(0, 42))
+
+
+def c_lever(p, q):
+    pivot = num(q.get('pivot', .5), 'lever.pivot')
+    if not 0 < pivot < 1:
+        raise ValueError('lever.pivot must be inside the bar')
+    x = 120*pivot - 60
+    p.line('bar', (-60, 0), (60, 0), width=3)
+    p.line('support', (x-10, 14), (x, 1), (x+10, 14), (x-10, 14))
+    p.terminals.update(left=(-60, 0), right=(60, 0), pivot=(x, 0))
+
+
+def c_electrolytic_cell(p, q):
+    level = liquid_level(q, 'electrolytic_cell.liquid')
+    if level is None:
+        raise ValueError('Electrolyte level required')
+    surface = 32-60*level
+    p.line('vessel', (-44,-32), (-44,32), (44,32), (44,-32))
+    p.line('surface', (-44,surface), (44,surface))
+    for name, x in [('left', -22), ('right', 22)]:
+        depth = num(q.get(name+'_end', 22), name+'_end')
+        if not -30 <= depth <= 30:
+            raise ValueError('Electrode end outside vessel')
+        immersed = q.get(name+'_immersed')
+        if immersed is not None and immersed is not (depth > surface):
+            raise ValueError('Electrode immersion contradicts source')
+        p.add(name, 'rect', at=[x-4,-46], width=8, height=46+depth, fill='white', stroke_width=1.5)
+        p.terminals[name] = (x, -46)
+
+
 def c_reagent_bottle(p, q):
     if q.get('mouth', 'wide') not in ('wide', 'narrow'):
         raise ValueError('mouth must be wide or narrow')
@@ -599,8 +644,10 @@ def c_thermometer(p, q):
     major = q.get('major')
     if major is not None:
         step = num(major, 'thermometer.major')
+        if step <= 0:
+            raise ValueError('thermometer.major must be positive')
         count = (high - low) / step
-        if step <= 0 or count > 40 or abs(count - round(count)) > 1e-9:
+        if count > 40 or round(count) < 1 or abs(count - round(count)) > 1e-9:
             raise ValueError('thermometer.major 必须整除量程且刻度不超过 40 格')
         for k in range(int(round(count)) + 1):
             value = low + step * k
@@ -916,6 +963,9 @@ def c_wash_bottle(p, q):
         p.line('stopper_hatch', (-10, -36), (10, -36), width=0.6, dash=[2, 2])
     in_end_y = 26 if in_depth == 'deep' else -22
     out_end_y = 26 if out_depth == 'deep' else -22
+    for label, depth in [('in', in_end_y), ('out', out_end_y)]:
+        if label+'_immersed' in q and (liq_y is None or q[label+'_immersed'] is not (depth > liq_y)):
+            raise ValueError('Tube immersion contradicts the recorded liquid surface')
     p.line('in_l', (-5.5, -47), (-5.5, in_end_y), width=1.1)
     p.line('in_r', (-2.5, -47), (-2.5, in_end_y), width=1.1)
     p.line('out_l', (2.5, -47), (2.5, out_end_y), width=1.1)
@@ -1389,8 +1439,10 @@ def c_axes(p, q):
         ):
             if major_key in q:
                 step = num(q[major_key], f'axes.{major_key}')
+                if step <= 0:
+                    raise ValueError('Axis step must be positive')
                 count = (hi - lo) / step
-                if step <= 0 or count > 40 or abs(count - round(count)) > 1e-9:
+                if count > 40 or round(count) < 1 or abs(count - round(count)) > 1e-9:
                     raise ValueError(f'axes.{major_key} 必须整除量程且不超过 40 格')
                 n_major = int(round(count))
                 for k in range(n_major + 1):
@@ -1414,8 +1466,10 @@ def c_axes(p, q):
                         p.terminals[f'y:{fmt_num(val)}'] = (0, -pos)
             if minor_key in q:
                 mstep = num(q[minor_key], f'axes.{minor_key}')
+                if mstep <= 0:
+                    raise ValueError('Minor axis step must be positive')
                 mcount = (hi - lo) / mstep
-                if mstep <= 0 or mcount > 100 or abs(mcount - round(mcount)) > 1e-9:
+                if mcount > 100 or round(mcount) < 1 or abs(mcount - round(mcount)) > 1e-9:
                     raise ValueError(f'axes.{minor_key} 必须整除量程且不超过 100 格')
                 for k in range(1, int(round(mcount)) + 1):
                     pos = round(span * k / round(mcount), 4)
@@ -1461,6 +1515,9 @@ COMPONENTS = {
     'meter_dial': (c_meter_dial, {'ranges', 'major_ticks', 'minor_ticks', 'mid_ticks', 'needle', 'needle_index',
                                   'needle_range', 'unit', 'terminals', 'wired_terminals', 'range_placement',
                                   'inner_label_offset', 'scale_label_size'}, FIXED),
+    'lens': (c_lens, {'style'}, UPRIGHT),
+    'lever': (c_lever, {'pivot'}, UPRIGHT),
+    'electrolytic_cell': (c_electrolytic_cell, {'liquid', 'left_end', 'right_end', 'left_immersed', 'right_immersed'}, UPRIGHT),
     'four_stroke': (c_four_stroke, {'stroke', 'progress', 'inlet', 'outlet'}, UPRIGHT),
     'pulley': (c_pulley, {'radius', 'mount'}, UPRIGHT),
     'right_angle': (c_right_angle, {'size'}, ANY),
@@ -1483,7 +1540,7 @@ COMPONENTS = {
     'adapter': (c_adapter, {'angle'}, UPRIGHT),
     'conical_flask': (c_conical_flask, {'liquid', 'stopper', 'drop'}, UPRIGHT),
     'evaporating_dish': (c_evaporating_dish, {'liquid', 'steam'}, UPRIGHT),
-    'wash_bottle': (c_wash_bottle, {'liquid', 'water_ticks', 'in_depth', 'out_depth', 'stopper'}, UPRIGHT),
+    'wash_bottle': (c_wash_bottle, {'in_immersed', 'out_immersed', 'liquid', 'water_ticks', 'in_depth', 'out_depth', 'stopper'}, UPRIGHT),
     'combustion_tube': (c_combustion_tube, {'length', 'solid', 'cotton', 'stoppers'}, UPRIGHT),
     'glass_rod': (c_glass_rod, {'length', 'angle'}, UPRIGHT),
     'graduated_cylinder': (c_graduated_cylinder, {'ticks', 'liquid'}, UPRIGHT),
