@@ -324,6 +324,74 @@ def liquid_level(q, what):
     return value
 
 
+def c_reagent_bottle(p, q):
+    if q.get('mouth', 'wide') not in ('wide', 'narrow'):
+        raise ValueError('mouth must be wide or narrow')
+    n = 9 if q.get('mouth') == 'narrow' else 21
+    p.line('body', (-n, -44), (-n, -31), (-28, -24), (-28, 37), (-25, 41),
+           (25, 41), (28, 37), (28, -24), (n, -31), (n, -44))
+    for sign, name in [(-1, 'left'), (1, 'right')]:
+        p.line(name, (n*sign, -44), ((n+3)*sign, -44), ((n+3)*sign, -40), (n*sign, -40))
+    if q.get('stopper'):
+        p.line('stopper', (-n+2, -31), (-n, -49), (n, -49), (n-2, -31), (-n+2, -31))
+    level = liquid_level(q, 'reagent_bottle.liquid')
+    if level:
+        p.line('liquid', (-28, 37-60*level), (28, 37-60*level))
+    p.terminals.update(mouth=(0, -44), base=(0, 41))
+
+
+def c_four_stroke(p, q):
+    """Ideal textbook cycle. Override valves only to preserve explicit source states."""
+    stroke = q.get('stroke')
+    stages = ('intake', 'compression', 'power', 'exhaust')
+    if stroke not in stages:
+        raise ValueError('four_stroke.stroke must name a stroke')
+    fraction = num(q.get('progress', .5), 'four_stroke.progress')
+    if not 0 <= fraction <= 1:
+        raise ValueError('progress must be between 0 and 1')
+    angle = math.pi * (stages.index(stroke) + fraction)
+    radius, rod = 22, 62
+    x, y = radius * math.sin(angle), 48 - radius * math.cos(angle)
+    pin_y = y - math.sqrt(rod**2 - x**2)
+    p.line('wall', (-32, 20), (-32, -65), (-23, -65))
+    p.line('head', (-9, -65), (9, -65))
+    p.line('right', (23, -65), (32, -65), (32, 20))
+    for ident, cx, opened in [('inlet', -16, stroke == 'intake'), ('outlet', 16, stroke == 'exhaust')]:
+        value = q.get(ident, opened)
+        if type(value) is not bool:
+            raise ValueError('Valve states must be boolean')
+        vy = -58 if value else -65
+        p.line(ident, (cx-8, vy), (cx+8, vy), width=2.5)
+        p.line(ident+'stem', (cx, vy), (cx, -79))
+    p.line('piston', (-31, pin_y+7), (-31, pin_y-8), (31, pin_y-8), (31, pin_y+7), (-31, pin_y+7))
+    p.line('ring', (-31, pin_y-4), (31, pin_y-4))
+    p.circle('wheel', (0, 48), radius)
+    p.line('arm', (0, 48), (x, y), width=3)
+    p.line('rod', (x, y), (0, pin_y), width=2.5)
+    for name, point in [('shaft', (0, 48)), ('crank', (x, y)), ('pin', (0, pin_y))]:
+        p.circle(name, point, 3, fill='white')
+        p.terminals[name] = point
+
+
+def c_pulley(p, q):
+    r = num(q.get('radius', 20), 'pulley.radius')
+    if not 10 <= r <= 60 or q.get('mount', 'fixed') not in ('fixed', 'moving'):
+        raise ValueError('Invalid pulley radius or mount')
+    side = 1 if q.get('mount') == 'moving' else -1
+    p.circle('rim', (0, 0), r)
+    p.circle('hub', (0, 0), 3)
+    p.line('support', (0, side*3), (0, side*(r+14)))
+    p.line('pin', (-7, side*(r+14)), (7, side*(r+14)))
+    p.terminals.update(left=(-r, 0), right=(r, 0), axle=(0, 0), pin=(0, side*(r+14)))
+
+
+def c_right_angle(p, q):
+    size = num(q.get('size', 10), 'right_angle.size')
+    if not 4 <= size <= 40:
+        raise ValueError('right_angle.size outside 4–40')
+    p.line('corner', (size, 0), (size, -size), (0, -size))
+
+
 def c_beaker(p, q):
     if q.get('spout'):
         p.line('wall', (-36, -40), (-30, -35), (-30, 36), (30, 36), (30, -36), (33, -40))
@@ -1393,6 +1461,10 @@ COMPONENTS = {
     'meter_dial': (c_meter_dial, {'ranges', 'major_ticks', 'minor_ticks', 'mid_ticks', 'needle', 'needle_index',
                                   'needle_range', 'unit', 'terminals', 'wired_terminals', 'range_placement',
                                   'inner_label_offset', 'scale_label_size'}, FIXED),
+    'four_stroke': (c_four_stroke, {'stroke', 'progress', 'inlet', 'outlet'}, UPRIGHT),
+    'pulley': (c_pulley, {'radius', 'mount'}, UPRIGHT),
+    'right_angle': (c_right_angle, {'size'}, ANY),
+    'reagent_bottle': (c_reagent_bottle, {'mouth', 'stopper', 'liquid'}, UPRIGHT),
     'beaker': (c_beaker, {'liquid', 'spout', 'water_ticks', 'lid'}, UPRIGHT),
     'test_tube': (c_test_tube, {'liquid', 'angle', 'stopper', 'in_depth', 'out_depth', 'strip', 'water_ticks'}, UPRIGHT),
     'flask': (c_flask, {'liquid', 'stopper'}, UPRIGHT),
@@ -2349,6 +2421,10 @@ def expand_glass_tube(element, end_fn):
     return out
 
 
+from figure_accel import stage
+
+
+@stage("expand")
 def expand_scene(scene, *, understanding=None, font_path=None):
     """Return a new scene containing only figure_drawing primitives; the input is not modified."""
     if not isinstance(scene, dict) or not isinstance(scene.get('elements'), list):
@@ -2649,7 +2725,7 @@ def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto
     import shutil
     from pipeline import inline_figure_files
     from figure_workflow import (_generate_one_item, _print_width_mm, figures, resolve_format,
-                                 eligible, skipped_photo)
+                                 eligible, skipped_photo, render_fingerprint)
     cand_path = Path(candidates_path).resolve()
     base = cand_path.parent
     data = json.loads(cand_path.read_text(encoding='utf-8'))
@@ -2663,8 +2739,10 @@ def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto
                     strip_selection(child)
     for block in data.get('blocks', []):
         strip_selection(block)
-    figs = figures(data)
+    from figure_recipes import materialize
+    figs = figures(materialize(data, isolate=True))
     fmt = resolve_format(figs, image_format)
+    environment = render_fingerprint(font_path, False, image_format=fmt)
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     results = []
@@ -2684,8 +2762,10 @@ def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto
                 record = {'attempts': []}
                 try:
                     _generate_one_item(item, record, fid, sid, base, Path(tmp) / str(len(results)),
-                                       font_path, fig['source_path'], image_format=fmt,
-                                       enforce_key_facts=True, print_width_mm=_print_width_mm(fig, sid, print_target))
+                                       font_path, fig['source_path'],
+                                       image_format=resolve_format([fig]) if image_format == 'auto' and not sid else fmt,
+                                       enforce_key_facts=True, print_width_mm=_print_width_mm(fig, sid, print_target),
+                                       environment=environment, preflight=True)
                     if record['state'] == 'skipped_photo':
                         row['status'] = 'fallback_declared'
                         continue

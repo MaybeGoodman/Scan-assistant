@@ -154,28 +154,66 @@ def _font_fingerprint():
     return fonts.hexdigest()
 
 
-def _pdf_pages(source, output, dpi):
+def _page_signature(pdf, index, page):
+    """Hash a self-contained PDFium page including referenced resources, omitting only random trailer IDs."""
+    from io import BytesIO
+    import pypdfium2 as pdfium
+    try:
+        with pdfium.PdfDocument.new() as one:
+            one.import_pages(pdf, [index])
+            stream = BytesIO()
+            one.save(stream)
+        body, sep, trailer = stream.getvalue().rpartition(b'trailer')
+        if not sep:
+            return None
+        trailer = re.sub(rb'/ID\s*\[\s*<[A-Fa-f0-9]+>\s*<[A-Fa-f0-9]+>\s*\]', b'', trailer)
+        geometry = repr((page.get_size(), page.get_bbox(), page.get_rotation())).encode()
+        return digest(body + sep + trailer + geometry).hexdigest()
+    except (AttributeError, ValueError, RuntimeError, OSError, TypeError):
+        return None
+
+
+def _pdf_pages(source, output, dpi, history=None, environment=None):
     import pypdfium2 as pdfium
 
     rows = []
+    # Global optional content, forms and tagged render settings are not page-local.
+    global_state = bool(re.search(rb'/(OCProperties|AcroForm|OutputIntents|Encrypt|ObjStm)\b', source.read_bytes()))
     with pdfium.PdfDocument(str(source)) as pdf:
+        old = (history or {}).get('pages', [])
+        compatible = (not global_state and history and history.get('environment') == environment
+                      and history.get('schema_version') == 1 and history.get('status') == 'completed'
+                      and history.get('page_count') == len(old) == len(pdf)
+                      and all(isinstance(row, dict) and row.get('page_no') == n
+                              for n, row in enumerate(old, 1)))
         for index in range(len(pdf)):
+            with closing(pdf[index]) as page:
+                with closing(page.get_textpage()) as textpage:
+                    full_text = textpage.get_text_bounded()
+                lines = [' '.join(line.split()) for line in full_text.splitlines() if line.strip()]
+                rows.append({'page_no': index + 1,
+                             'page_signature': None if global_state else _page_signature(pdf, index, page),
+                             'start': digest('\n'.join(lines[:3]).encode('utf-8')).hexdigest(),
+                             'end': digest('\n'.join(lines[-3:]).encode('utf-8')).hexdigest()})
+        for index, row in enumerate(rows):
+            if compatible:
+                prior = old[index]
+                if (row['page_signature'] and _approved(prior)
+                        and all(value == prior.get(key) for key, value in row.items())
+                        and all(key in prior for key in PAGE_FIELDS)
+                        and (not index or rows[index-1]['end'] == old[index-1].get('end'))
+                        and (index+1 == len(rows) or rows[index+1]['start'] == old[index+1].get('start'))):
+                    row.update({k: prior[k] for k in PAGE_FIELDS})
+                    row['skipped_raster'] = True
+                    continue
             with closing(pdf[index]) as page:
                 bitmap = page.render(scale=dpi / 72, rev_byteorder=True)
                 try:
                     with bitmap.to_pil().convert('RGB') as rgb:
-                        pixel_hash = digest(rgb.tobytes()).hexdigest()
+                        row.update(width=rgb.width, height=rgb.height, rgb_pixel_sha256=digest(rgb.tobytes()).hexdigest())
                         rgb.save(output / f'{index + 1:04d}.png', dpi=(dpi, dpi))
-                        size = rgb.size
                 finally:
                     bitmap.close()
-                with closing(page.get_textpage()) as textpage:
-                    full_text = textpage.get_text_bounded()
-                lines = [' '.join(line.split()) for line in full_text.splitlines() if line.strip()]
-                rows.append({'page_no': index + 1, 'width': size[0], 'height': size[1],
-                             'rgb_pixel_sha256': pixel_hash,
-                             'start': digest('\n'.join(lines[:3]).encode('utf-8')).hexdigest(),
-                             'end': digest('\n'.join(lines[-3:]).encode('utf-8')).hexdigest()})
     if not rows:
         raise RenderBlocked('The renderer produced no pages')
     return rows
@@ -234,7 +272,7 @@ def structure_report(source):
 
 def render_review(source, ledger, *, renderer=None, dpi=200, previous=None, timeout=180,
                   structure=None):
-    """Render every page, persist a ledger, and expose full PNGs for pending pages."""
+    """Fingerprint pages and render changed pages, persist a ledger, and expose full PNGs for pending pages."""
     started = time.monotonic()
     source, ledger = Path(source).resolve(), Path(ledger).resolve()
     if source == ledger:
@@ -267,7 +305,8 @@ def render_review(source, ledger, *, renderer=None, dpi=200, previous=None, time
             import pypdfium2 as pdfium
             environment = {'renderer': renderer, **engine, 'fonts_sha256': _font_fingerprint(),
                            'pypdfium2': version('pypdfium2'), 'pdfium': str(pdfium.PDFIUM_INFO), 'dpi': dpi}
-            pages = _pdf_pages(pdf, temporary, dpi)
+            pages = _pdf_pages(pdf, temporary, dpi, history, environment)
+            record['rasterized_pages'] = sum(not row.get('skipped_raster') for row in pages)
             if sha256(source) != digest_before:
                 raise RenderBlocked('Input changed while rendering')
             reused = _reusable_pages(pages, history, environment)

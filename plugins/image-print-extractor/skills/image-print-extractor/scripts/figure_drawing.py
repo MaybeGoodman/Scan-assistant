@@ -53,7 +53,7 @@ def resolve_format(figures, requested='auto'):
         return normalize_image_format(requested)
     items = [i for f in figures if f.get('relation') in ('main', 'supporting')
              for i in (f.get('subfigures') or [f])]
-    host = [allows_generative(i) and 'scene' not in (i.get('drawing') or {})
+    host = [allows_generative(i) and not {'scene', 'recipe'} & set(i.get('drawing') or {})
             and not (i.get('drawing') or {}).get('tool_unavailable')
             and i.get('redrawable') is not False and not i.get('critical_uncertainty') for i in items]
     return ('png' if all(host) else 'both') if any(host) else 'svg'
@@ -498,7 +498,10 @@ def _truetype(path_str, size):
 @functools.lru_cache(maxsize=32)
 def _ttfont(path_str, font_index=0):
     from fontTools.ttLib import TTFont
+    # Close lazily loaded font files on eviction and interpreter shutdown.
     tt = TTFont(path_str, fontNumber=font_index, lazy=True)
+    import weakref
+    weakref.finalize(tt, tt.reader.close)
     return tt, tt.getBestCmap() or {}, tt.getGlyphSet(), tt['hmtx'], tt['head'].unitsPerEm
 
 
@@ -851,13 +854,18 @@ def _png_scale(w, h, scale, target_width_mm=None):
     return max(scale, math.ceil(MIN_PNG[0] / w), math.ceil(MIN_PNG[1] / h), math.ceil(req_px / w))
 
 
+from figure_accel import stage
+
+
+@stage("render")
 def render(scene, svg_path=None, png_path=None, *, preview_png_path=None, understanding=None, scale=3,
-           font_path=None, outline_text=True, target_width_mm=None):
+           font_path=None, outline_text=True, target_width_mm=None, _expanded=False):
     """Expand & validate once, then emit SVG and/or supersampled PNG from the single expanded scene."""
     if svg_path is None and png_path is None and preview_png_path is None:
         raise ValueError('At least one of svg_path, png_path or preview_png_path must be specified')
     from figure_components import expand_scene
-    scene = expand_scene(scene, understanding=understanding, font_path=font_path)
+    if not _expanded:
+        scene = expand_scene(scene, understanding=understanding, font_path=font_path)
     scene = deepcopy(validate_scene(scene, understanding))
     if type(scale) is not int or not 2 <= scale <= 6:
         raise ValueError('PNG scale must be 2 to 6')
@@ -913,10 +921,11 @@ def render(scene, svg_path=None, png_path=None, *, preview_png_path=None, unders
     return result
 
 
-def render_to_png_bytes(scene, *, understanding=None, scale=3, font_path=None, target_width_mm=None):
+def render_to_png_bytes(scene, *, understanding=None, scale=3, font_path=None, target_width_mm=None, _expanded=False):
     """In-memory PNG rasterization from a validated scene (zero disk PNG side effects)."""
     from figure_components import expand_scene
-    scene = expand_scene(scene, understanding=understanding, font_path=font_path)
+    if not _expanded:
+        scene = expand_scene(scene, understanding=understanding, font_path=font_path)
     scene = deepcopy(validate_scene(scene, understanding))
     w, h = scene['width'], scene['height']
     eff_scale = _png_scale(w, h, scale, target_width_mm)
@@ -1053,9 +1062,10 @@ GROUP_PRINT_WIDTH_MM = 150.0
 SINGLE_PRINT_WIDTH_MM = 80.0
 
 
+@stage("print_check")
 def check_print_readability(scene, *, font_path=None, target_width_mm=SINGLE_PRINT_WIDTH_MM,
                             min_label_mm=PRINT_MIN_LABEL_MM, min_small_label_mm=PRINT_MIN_SMALL_LABEL_MM,
-                            min_stroke_mm=PRINT_MIN_STROKE_MM, clearance_ratio=LABEL_CLEARANCE_RATIO):
+                            min_stroke_mm=PRINT_MIN_STROKE_MM, clearance_ratio=LABEL_CLEARANCE_RATIO, _expanded=False):
     """Deterministic print-readability check at equivalent print width (requirements 4.1).
 
     Main labels >= 1.8 mm, sub/superscripts and labels flagged ``small`` (dial/tick numbers) >= 1.3 mm,
@@ -1063,7 +1073,7 @@ def check_print_readability(scene, *, font_path=None, target_width_mm=SINGLE_PRI
     other labels and from every wire/curve/outline/terminal.
     """
     from figure_components import check_label_element_collisions, check_label_overlaps, expand_scene, label_ink_box
-    expanded = expand_scene(scene, font_path=font_path)
+    expanded = scene if _expanded else expand_scene(scene, font_path=font_path)
     width = number(expanded['width'])
     mm_per_unit = target_width_mm / width
     labels = [e for e in expanded['elements'] if isinstance(e, dict) and e.get('kind') == 'label']

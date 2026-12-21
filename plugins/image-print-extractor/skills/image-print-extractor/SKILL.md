@@ -65,6 +65,10 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 3. 遇到数学或化学表达式，按 [表达式规则](references/formulas.md) 恢复二维结构、区分行内与独立表达式：数学在非 Word 用 `$...$`／`$$...$$`，Word 转原生 OMML；化学按上节规范化。两类均不用图片代替，不求解、化简、配平或纠错，也不为题号、年份强加数学格式。
 4. 遇到表格或图形，按 [富内容输出](references/rich-output.md) 生成真实表格并记录图形区域和正文关联（图题、图注保留在原位置）。用户明确要求“仅重绘插图”时，只确认仍有实质歧义的范围，按 [图片重绘](references/figure-redraw.md) 执行（流水线传 `--format images`），不强制生成 Word 或重复询问是否重绘。重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画直接安排生图；复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数、受力和光路等采用可校验的结构化绘制。显式指定格式优先。
 
+   开始前按需用 `doctor.py --workflow docx --pdf` 诊断；仅提取文字选 text。用户重复已确认 Word 时可传 `confirmation.py parse --confirmed-word yes`。不为已明确的重绘方式、PNG 或 SVG 再次提问。
+
+   对串联电路先用 series 简写，同题器材优先共享 scene_templates；复杂教学插图需要精确标注时，优先让宿主生成无字主体，再按锚点叠加程序图层。涉及这些操作或分组复核时按需读取[模板、分层绘制与复核](references/figure-p1.md)。不要在单次任务中反复加载完整规范。
+
    在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。逐项执行 `host_image_jobs`，查看原图并实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。
 
    文件导出（HTML／Word／纯图）优先使用流水线一次完成筛选、图片处理与导出：
@@ -75,7 +79,7 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 
    每次命令结束只看输出 JSON 的 `status`、`delivery` 和 `next_action`：
    - `completed`：交付 `output`。若 `delivery=draft`，说明待复核位置，处理后用 `pipeline.py finalize` 生成新 Word，新版仍经过页级门禁。已完成运行如用户补充要求“再给一份 PNG/SVG”，可用 `pipeline.py export-format --state <已完成state> --to-format <svg|png|both> --output <新目录>` 从已验收场景确定性导出补充格式，无需重新理解或返工。
-   - `awaiting_review`：按 `view_files` 逐图查看原尺寸原图与候选图件（SVG 模式下通过内部非交付审阅缓存 `view_files.review_preview` / `view_files.png` 看图，并核对交付 SVG）。按视觉结果填全部检查项，可以分批提交。填报错误时按 `issues` 改相应行，保留当前候选和尝试次数。另存后运行 `pipeline.py review --state <state> --reviews <文件>`。
+   - `awaiting_review`：按 `view_files` 逐图查看原尺寸原图与候选图件（SVG 模式下通过内部非交付审阅缓存 `view_files.review_preview` / `view_files.png` 看图，并核对交付 SVG）。按视觉结果填写全部 checks，或按 review_groups 明确逐组填写 group_checks，不可混用；可以分批提交。填报错误时按 `issues` 改相应行，保留当前候选和尝试次数。另存后运行 `pipeline.py review --state <state> --reviews <文件>`。
    - `needs_retry`：只修 `needs_retry` 列出的单图、子图或合成图。单图或子图补丁写 `{"drawing": {...}}`；合成图可写 `{"layout": {...}}`，或指定导致问题的子图。运行 `pipeline.py retry --state <state> --drawing <figure_id[:subfigure_id]>=<文件>`。单独报告 `failed_figures` 中已按规则回退的图。
    - `awaiting_visual_review`：只读取 `visual_review.pending_page_files` 中的整页 PNG。首次 Word 交付须看全卷。逐页对照文档与题面后，把模板填好并另存，用 `pipeline.py visual-review --state <state> --reviews <文件>` 提交。
    - `render_blocked`：查看结构审计和渲染原因。本机 Microsoft Word 或显式选用的 LibreOffice 可用后，运行 `pipeline.py render --state <state>`。按实际状态报告证据，等待通过才交付正式文件。

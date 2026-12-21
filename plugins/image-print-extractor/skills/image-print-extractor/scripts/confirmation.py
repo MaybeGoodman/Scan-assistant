@@ -252,7 +252,7 @@ def image_format_value(text, *, allow_bare_both=False):
     return None
 
 
-def parse(response, ask):
+def parse(response, ask, *, confirmed=None):
     """Return {'word', 'image_mode', 'image_fallback', 'generate', 'image_format', 'ambiguous'}."""
     if not isinstance(response, str):
         raise ValueError('回答必须是文字')
@@ -261,6 +261,7 @@ def parse(response, ask):
         raise ValueError('ask 只能包含 word、image、generate、image_format')
     text = normalize(response)
     text = re.sub(r'(?:不要|不用|无需)按原图(?:还原|重绘)?(?=[,， ]*按题意)', '', text)
+    text = re.sub(r'(?:不要|不必|无需|不用|不要求|不需要)(?:忠实(?:还原|重绘)?|高保真|保持(?:原图)?(?:比例|器材外形)|照搬原图)', '', text)
     for labels in (IMAGE_OPTIONS, WORD_OPTIONS):
         for code, label in labels.items():
             text = text.replace(normalize(code + '. ' + label), normalize(label))
@@ -269,6 +270,8 @@ def parse(response, ask):
 
     def record(item, value):
         if item not in asked:
+            if confirmed and item in confirmed and value == confirmed[item]:
+                return
             raise ValueError(f'回答了未询问的项：{item}')
         found[item].add(value)
 
@@ -303,7 +306,7 @@ def parse(response, ask):
                 fragments = []
             elif not NEGATED_PRESERVE.search(text):
                 try:
-                    found['image'].add(reply_mode(response))
+                    found['image'].add(reply_mode(text))
                     fragments = []
                 except ValueError:
                     pass
@@ -384,6 +387,7 @@ def main():
     q.add_argument('--word', action='store_true')
     q.add_argument('--no-image', action='store_true')
     p = sub.add_parser('parse')
+    p.add_argument('--confirmed-word', choices=['yes', 'no'])
     p.add_argument('--ask', required=True, help='word, image, generate or a comma list: the items actually asked')
     p.add_argument('--response', required=True, help="The user's actual reply in the current chat")
     args = parser.parse_args()
@@ -391,7 +395,8 @@ def main():
         if args.command == 'questions':
             print(json.dumps(questions(args.count, word=args.word, image=not args.no_image), ensure_ascii=False))
             return
-        result = parse(args.response, [part.strip() for part in args.ask.split(',') if part.strip()])
+        result = parse(args.response, [part.strip() for part in args.ask.split(',') if part.strip()],
+                       confirmed={'word': args.confirmed_word == 'yes'} if args.confirmed_word else None)
     except ValueError as exc:
         print(json.dumps({'error': str(exc)}, ensure_ascii=False))
         sys.exit(1)
