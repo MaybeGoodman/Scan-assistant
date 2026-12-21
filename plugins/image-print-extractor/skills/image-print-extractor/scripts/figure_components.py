@@ -2643,77 +2643,71 @@ def preview(scene_path, output_dir, *, understanding_path=None, font_path=None, 
     return out
 
 
-def preflight(candidates_path, output_dir, *, font_path=None, image_format='svg'):
-    """Batch-validate all figures (and subfigures) in candidates.json without consuming pipeline retries."""
-    from figure_drawing import check_black_white, check_print_readability, render, validate_scene
+def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto', print_target='standalone'):
+    """Run actual item generation in scratch without changing the task's retry budget."""
+    from tempfile import TemporaryDirectory
+    import shutil
+    from pipeline import inline_figure_files
+    from figure_workflow import (_generate_one_item, _print_width_mm, figures, resolve_format,
+                                 eligible, skipped_photo)
     cand_path = Path(candidates_path).resolve()
     base = cand_path.parent
     data = json.loads(cand_path.read_text(encoding='utf-8'))
-    task = data.get('figure_task') or {}
-    figs = task.get('figures') or []
+    inline_figure_files(data, base)
+    # The host can run this before semantic selection; validate a separate structural copy.
+    def strip_selection(block):
+        block.pop('selection', None)
+        for key in ('runs', 'cells'):
+            for child in block.get(key, []):
+                if isinstance(child, dict):
+                    strip_selection(child)
+    for block in data.get('blocks', []):
+        strip_selection(block)
+    figs = figures(data)
+    fmt = resolve_format(figs, image_format)
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     results = []
-    ok_all = True
-    for fig in figs:
-        fid = fig.get('figure_id', '?')
-        entry = deepcopy(fig)
-        if 'figure_file' in entry:
-            fpath = (base / entry.pop('figure_file')).resolve()
-            if not fpath.is_file():
-                results.append({'figure_id': fid, 'ok': False, 'errors': [f'找不到 figure_file：{fpath}']})
-                ok_all = False
+    with TemporaryDirectory(dir=base) as tmp:
+        for fig in figs:
+            if not (eligible(fig) or skipped_photo(fig)):
                 continue
-            entry.update(json.loads(fpath.read_text(encoding='utf-8')))
-        targets = [(f'{fid}:{s["subfigure_id"]}', s) for s in entry['subfigures']] if entry.get('subfigures') else [(fid, entry)]
-        for label, item in targets:
-            row = {'id': label, 'figure_type': item.get('figure_type'), 'ok': True, 'errors': [], 'warnings': []}
-            if item.get('redrawable') is False or item.get('critical_uncertainty') is True:
-                row['status'] = 'fallback_declared'
+            fid = fig['figure_id']
+            for item in fig.get('subfigures') or [fig]:
+                sid = item.get('subfigure_id')
+                label = f'{fid}:{sid}' if sid else fid
+                row = {'id': label, 'figure_type': item['figure_type'], 'ok': True, 'errors': [], 'warnings': []}
                 results.append(row)
-                continue
-            drawing = item.get('drawing') or {}
-            if 'scene' not in drawing:
-                if 'generated_png' in drawing:
-                    gpath = base / drawing['generated_png']
-                    try:
-                        check_black_white(gpath)
-                        row['status'] = 'generative_ready'
-                    except Exception as exc:
-                        row.update(ok=False, errors=[str(exc)])
-                        ok_all = False
-                else:
-                    row.update(ok=False, errors=['缺少 drawing.scene'])
-                    ok_all = False
-                results.append(row)
-                continue
-            try:
-                safe_name = label.replace(':', '-')
-                expanded = expand_scene(drawing['scene'], understanding=item.get('understanding'), font_path=font_path)
-                validate_scene(expanded, item.get('understanding'))
-                rd = check_print_readability(drawing['scene'], font_path=font_path)
-                if not rd['ok']:
-                    row['warnings'].extend(rd['issues'])
-                svg = out_dir / f'{safe_name}.svg' if image_format in {'svg', 'both'} else None
-                png = out_dir / f'{safe_name}.png' if image_format in {'png', 'both'} else None
-                for p in (svg, png):
-                    if p and p.exists():
-                        p.unlink()
-                meta = render(drawing['scene'], svg_path=svg, png_path=png,
-                              understanding=item.get('understanding'), font_path=font_path)
-                if meta.get('font_fallback'):
-                    row['warnings'].append('font_fallback: 标注未使用衬线字体')
-                if png:
-                    check_black_white(png)
-                    row['preview'] = str(png)
-                elif svg:
-                    row['svg'] = str(svg)
-                row['status'] = 'ready'
-            except Exception as exc:
-                row.update(ok=False, errors=[str(exc)])
-                ok_all = False
-            results.append(row)
-    return {'ok': ok_all, 'count': len(results), 'results': results}
+                if item.get('redrawable') is False or item.get('critical_uncertainty') is True:
+                    row['status'] = 'fallback_declared'
+                    continue
+                record = {'attempts': []}
+                try:
+                    _generate_one_item(item, record, fid, sid, base, Path(tmp) / str(len(results)),
+                                       font_path, fig['source_path'], image_format=fmt,
+                                       enforce_key_facts=True, print_width_mm=_print_width_mm(fig, sid, print_target))
+                    if record['state'] == 'skipped_photo':
+                        row['status'] = 'fallback_declared'
+                        continue
+                    if record['state'] != 'awaiting_validation':
+                        raise ValueError(record['reason'])
+                    entry = record['attempts'][-1]
+                    for key, field in [('png_path', 'preview'), ('svg_path', 'svg')]:
+                        if entry.get(key):
+                            source = base / entry[key]
+                            target = out_dir / (label.replace(':', '__') + source.suffix)
+                            if target.exists():
+                                import uuid
+                                target = target.with_stem(target.stem + '-' + uuid.uuid4().hex[:8])
+                            shutil.copyfile(source, target)
+                            row[field] = str(target)
+                    if entry.get('font_fallback'):
+                        row['warnings'].append('font_fallback: 标注未使用衬线字体')
+                    row['status'] = 'generative_ready' if entry['drawing_method'] == 'generative' else 'ready'
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    row.update(ok=False, status='fix_required', errors=[str(exc)])
+    return {'ok': all(row['ok'] for row in results), 'image_format': fmt,
+            'count': len(results), 'results': results}
 
 
 def main():
@@ -2731,7 +2725,8 @@ def main():
     p.add_argument('candidates', help='candidates.json containing figure_task')
     p.add_argument('--output-dir', required=True)
     p.add_argument('--font')
-    p.add_argument('--image-format', choices=('svg', 'png', 'both'), default='png')
+    p.add_argument('--image-format', choices=('auto', 'svg', 'png', 'both'), default='auto')
+    p.add_argument('--print-target', choices=('standalone', 'word'), default='standalone')
     p = sub.add_parser('clean-image', help='Remove paper gray background / bleed-through or normalize generated line art')
     p.add_argument('source')
     p.add_argument('output')
@@ -2744,7 +2739,7 @@ def main():
             result = {name: {'params': sorted(params), 'orientations': sorted(turns)}
                       for name, (_, params, turns) in COMPONENTS.items()}
         elif args.command == 'preflight':
-            result = preflight(args.candidates, args.output_dir, font_path=args.font, image_format=args.image_format)
+            result = preflight(args.candidates, args.output_dir, font_path=args.font, image_format=args.image_format, print_target=args.print_target)
         elif args.command == 'clean-image':
             from figure_drawing import check_black_white, clean_scan_image
             result = clean_scan_image(args.source, args.output, mode=args.mode, overwrite=args.overwrite)

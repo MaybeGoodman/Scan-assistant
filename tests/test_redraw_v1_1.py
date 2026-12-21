@@ -363,8 +363,8 @@ class RedrawV11Tests(unittest.TestCase):
         self.assertEqual(bad_ledger['records'][0]['subfigures'][0]['state'], 'failed')
         self.assertIn('Technical diagrams require structured drawing', bad_ledger['records'][0]['subfigures'][0]['reason'])
 
-        # In svg default mode, generative photo without scene falls back; with image_format='both', hybrid group succeeds.
-        ledger = generate(doc, self.root, self.root / 'hyb_img', mode='redraw', image_format='both')
+        # Auto keeps a vector path for technical tiles alongside the generated photo.
+        ledger = generate(doc, self.root, self.root / 'hyb_img', mode='redraw')
         self.assertEqual(ledger['records'][0]['state'], 'awaiting_validation')
         tpl1 = review_template(ledger)
         self.assertEqual(len(tpl1['reviews']), 2)

@@ -1,6 +1,6 @@
 ---
 name: image-print-extractor
-description: 提取图片或 PDF 的主体印刷内容，过滤无关广告、水印和宣传二维码，保留表格及印刷答案；可导出原题版或去答案的学生版，含待复核内容时交付带标记草稿；支持可选教学插图识别与黑白重绘，技术图优先结构化绘制并对照校验。聊天中化学用 LaTeX 源码，确认 Word 后数学转可编辑公式、化学直接显示；提取后可接同类题生成；本技能自身不解题，也不单独全文转录手写。
+description: 提取图片或 PDF 的主体印刷内容，过滤无关广告、水印和宣传二维码，保留表格及印刷答案；可导出原题版或去答案的学生版，含待复核内容时交付带标记草稿；支持可选教学插图识别与黑白重绘，优先宿主生图，精确关系结构化绘制并对照校验。聊天中化学用 LaTeX 源码，确认 Word 后数学转可编辑公式、化学直接显示；提取后可接同类题生成；本技能自身不解题，也不单独全文转录手写。
 ---
 
 # 图片印刷体提取
@@ -63,15 +63,19 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 1. 查看原图，先按 [主体内容筛选](references/main-content.md) 分析结构、类别及关联，再按阅读顺序转录：单栏从上到下，双栏先左后右，跨栏标题先读；复杂版面保持局部连续。
 2. 按上述约束转录，保留段落、换行、题号、选项和列表关系。中文自然语言用全角标点；数学、坐标、英文、代码和技术符号不做全角替换。逗号按语义双向规范化（中文句中分隔两个独立完整表达式用中文“，”并拆成两个表达式，同一表达式内部用英文逗号，不加 `〔〕`、不进补写说明），详见 [表达式规则](references/formulas.md)。
 3. 遇到数学或化学表达式，按 [表达式规则](references/formulas.md) 恢复二维结构、区分行内与独立表达式：数学在非 Word 用 `$...$`／`$$...$$`，Word 转原生 OMML；化学按上节规范化。两类均不用图片代替，不求解、化简、配平或纠错，也不为题号、年份强加数学格式。
-4. 遇到表格或图形，按 [富内容输出](references/rich-output.md) 生成真实表格并记录图形区域和正文关联（图题、图注保留在原位置）。用户明确要求“仅重绘插图”时，只确认仍有实质歧义的范围，按 [图片重绘](references/figure-redraw.md) 默认交付自包含纯矢量 SVG（`--image-format svg`，仅显式要求位图/双格式时传 `png` 或 `both`，流水线传 `--format images`），不强制生成 Word 或重复询问是否重绘。文件导出（HTML／Word／纯图）优先使用流水线一次完成筛选、图片处理与导出：
+4. 遇到表格或图形，按 [富内容输出](references/rich-output.md) 生成真实表格并记录图形区域和正文关联（图题、图注保留在原位置）。用户明确要求“仅重绘插图”时，只确认仍有实质歧义的范围，按 [图片重绘](references/figure-redraw.md) 执行（流水线传 `--format images`），不强制生成 Word 或重复询问是否重绘。重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画直接安排生图；复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数、受力和光路等采用可校验的结构化绘制。显式指定格式优先。
+
+   在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。逐项执行 `host_image_jobs`，查看原图并实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。
+
+   文件导出（HTML／Word／纯图）优先使用流水线一次完成筛选、图片处理与导出：
 
    ```text
-   python -X utf8 <skill-dir>/scripts/pipeline.py run candidates.json --source <原始附件> --run-id r1 --scope <main|all-printed|all-text> [--preserve <类别>] [--include-handwriting] --image-mode <ignore|preserve|redraw> [--image-format <svg|png|both>] [--image-fallback original] [--clean-fallback] [--disallow-handwriting-fallback] [--reuse-from <前次台账>] --format <html|docx|images> [--word-confirmed] [--renderer <word|libreoffice>] [--reuse-render-from <前次页级台账>] [--output-mode <original|student>] [--chemistry-format <native|source>] [--paste-target <axmath|markdown>] [--blank-latex <underline|escaped>] --output <输出目录或 .docx>
+   python -X utf8 <skill-dir>/scripts/pipeline.py run candidates.json --source <原始附件> --run-id r1 --scope <main|all-printed|all-text> [--preserve <类别>] [--include-handwriting] --image-mode <ignore|preserve|redraw> [--image-format <auto|svg|png|both>] [--image-fallback original] [--clean-fallback] [--disallow-handwriting-fallback] [--reuse-from <前次台账>] --format <html|docx|images> [--word-confirmed] [--renderer <word|libreoffice>] [--reuse-render-from <前次页级台账>] [--output-mode <original|student>] [--chemistry-format <native|source>] [--paste-target <axmath|markdown>] [--blank-latex <underline|escaped>] --output <输出目录或 .docx>
    ```
 
    每次命令结束只看输出 JSON 的 `status`、`delivery` 和 `next_action`：
    - `completed`：交付 `output`。若 `delivery=draft`，说明待复核位置，处理后用 `pipeline.py finalize` 生成新 Word，新版仍经过页级门禁。已完成运行如用户补充要求“再给一份 PNG/SVG”，可用 `pipeline.py export-format --state <已完成state> --to-format <svg|png|both> --output <新目录>` 从已验收场景确定性导出补充格式，无需重新理解或返工。
-   - `awaiting_review`：按 `view_files` 逐图查看原尺寸原图与候选图件（SVG 默认模式下通过内部非交付审阅缓存 `view_files.review_preview` / `view_files.png` 看图，并核对交付 SVG）。按视觉结果填全部检查项，可以分批提交。填报错误时按 `issues` 改相应行，保留当前候选和尝试次数。另存后运行 `pipeline.py review --state <state> --reviews <文件>`。
+   - `awaiting_review`：按 `view_files` 逐图查看原尺寸原图与候选图件（SVG 模式下通过内部非交付审阅缓存 `view_files.review_preview` / `view_files.png` 看图，并核对交付 SVG）。按视觉结果填全部检查项，可以分批提交。填报错误时按 `issues` 改相应行，保留当前候选和尝试次数。另存后运行 `pipeline.py review --state <state> --reviews <文件>`。
    - `needs_retry`：只修 `needs_retry` 列出的单图、子图或合成图。单图或子图补丁写 `{"drawing": {...}}`；合成图可写 `{"layout": {...}}`，或指定导致问题的子图。运行 `pipeline.py retry --state <state> --drawing <figure_id[:subfigure_id]>=<文件>`。单独报告 `failed_figures` 中已按规则回退的图。
    - `awaiting_visual_review`：只读取 `visual_review.pending_page_files` 中的整页 PNG。首次 Word 交付须看全卷。逐页对照文档与题面后，把模板填好并另存，用 `pipeline.py visual-review --state <state> --reviews <文件>` 提交。
    - `render_blocked`：查看结构审计和渲染原因。本机 Microsoft Word 或显式选用的 LibreOffice 可用后，运行 `pipeline.py render --state <state>`。按实际状态报告证据，等待通过才交付正式文件。
@@ -80,7 +84,7 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 
    `--source` 为原始 PDF 或图片（超过 5 页须经 `pdf_batches.py` 分批合并）；`--scope`／`--preserve`／`--include-handwriting`、`--image-mode`、`--image-fallback`（仅选项 D 时传 `original`）和 `--word-confirmed` 必须如实来自当前聊天中的用户选择。无插图任务时可省略 `--image-mode`。
 
-   长任务控制上下文：每批 `commit` 后只看 `status` 输出，不重开已提交批次；重绘时每张图的理解与绘图写入单独 `figure_file`（见 [图片重绘](references/figure-redraw.md)），优先使用 `figure_components.py` 组件库（含化学实验器材与 `glass_tube` 双线导管原语），进流水线前可用 `figure_components.py preflight` 批量预检、`clean-image` 清底或规范化生成图；会话恢复或不确定进度时先运行 `pipeline.py resume <工作目录>`（一次列出流水线、PDF 批次和同类题台账），按 `next_action`／`handoff_summary` 继续。Word 首次验收看全部页，修订后只加载台账列出的整页 PNG。完整度量留在 `<run_id>-work/metrics.json`。
+   长任务控制上下文：每批 `commit` 后只看 `status` 输出，不重开已提交批次；重绘时每张图的理解与绘图写入单独 `figure_file`（见 [图片重绘](references/figure-redraw.md)），优先使用 `figure_components.py` 组件库（含化学实验器材与 `glass_tube` 双线导管原语），进流水线前可用 `figure_components.py preflight` 批量预检（Word 加 `--print-target word`）、`clean-image` 清底或规范化生成图；会话恢复或不确定进度时先运行 `pipeline.py resume <工作目录>`（一次列出流水线、PDF 批次和同类题台账），按 `next_action`／`handoff_summary` 继续。Word 首次验收看全部页，修订后只加载台账列出的整页 PNG。完整度量留在 `<run_id>-work/metrics.json`。
 
 5. 逐区域对照原图复核：检查过滤是否误删正文、条件、图内标记或印刷答案，以及漏字、顺序、印刷/手写混淆、公式与化学规范、表格合并和空白。文件模式先看筛选报告和导出复核记录，核对每处 `〔〕` 都在补写清单中有对应条目，无法推断处保留 `XXX`。
 6. 图片按开始前确定的 `image_mode` 依 [图片重绘](references/figure-redraw.md) 执行；仅当预扫描未发现、正式处理中才发现有效插图时，输出文字后补问一次相同的四选项（已授权则不问）；预扫描发现但正式处理确认均无效时不再询问。每图最多两次生成，失败不得影响已完成文字与独立的格式选择。
