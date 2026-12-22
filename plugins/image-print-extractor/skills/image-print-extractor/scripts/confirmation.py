@@ -67,7 +67,7 @@ IMAGE_LABELS = {'重新绘制插图': 'redraw', '重新绘制': 'redraw', '不�
 
 STRATEGIES = ('semantic', 'faithful')
 IMAGE_OPTIONS = {
-    'D': '按题意重绘，失败或照片保留原图（推荐）',
+    'D': '按题意重绘，失败或复杂照片保留原图（推荐）',
     'A': '按题意重绘，失败处留占位',
     'C': '保留原图',
     'B': '省略插图',

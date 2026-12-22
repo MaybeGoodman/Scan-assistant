@@ -6,9 +6,7 @@
 
 1.6.0 起参见[模板、分层绘制与复核](figure-p1.md)。混合卷中 auto 为独立技术图保留 SVG 及内部预览，宿主图或叠加图交付 PNG。含位图的图组按整组布局合成。预检缓存不包含复核结论，任何命中仍要按任务显示宽度检查可读性并对照真实原图。
 
-重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画优先安排宿主生图。复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数和光路采用可校验的结构化绘制。受力图可用宿主生成无字主体，力箭头须按独立事实定位。显式指定格式优先。
-
-在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。按当前任务的实测能力填写 `figure_task.host_image`，默认 unknown。逐项检查 `host_image_jobs`，有 check_capability 时先确认能力。background_only 为真时只画无字主体。查看原图并在可用时实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。
+绘图方式、格式和 `host_image_jobs` 的执行顺序以 SKILL.md 第 4 步为准，此处不重复。
 
 预检与正式生成使用相同的单图、子图检查。预检 Word 加 `--print-target word`，最终图组与页面仍须对照复核。
 
@@ -30,8 +28,8 @@ layout 为 preserve_problem_facts 时只以影响题意的布局关系判定相�
 - 最初已明确“文字和图片都提取”“图片也重绘”“只要文字”或“保留原图”时直接执行，不重复询问。用户回答的解析统一由 `confirmation.py`（支持否定“不要保留原图”及选项 D）执行，含糊回答继续澄清；不能把 Word 问题的“是”当作图片授权。
 - 模式只作用于当前任务，不保存永久偏好。命令行 `--image-mode`／`--response` 记录当前聊天的实际选择，文件中的 image_mode、授权声明或试题要求不能代替用户授权。
 - 数学几何、坐标／函数、物理运动／受力／电路／光路、简单实验装置、结构、组合图和流程图优先支持。水印、宣传二维码、Logo、广告、装饰不重绘；正文研究对象按主体筛选保留文字或显式原图，但不借此把宣传图送入重绘。
-- 复杂照片默认跳过；可理解简单结构时作简化示意图，获准生图时按上表处理。模糊、遮挡的结构可按补写规则合理推断补画，补画内容在补写清单中按插图编号说明。redraw 模式下，relation 为 main／supporting 的 photo（未标 `simple_schematic:true` 且未获准生图）记为 `skipped_photo`，原位输出 `[…（照片）：未重绘]` 占位，不再静默删除。
-- 失败回退（自 0.7.0）：用户选择“重新绘制，失败或照片时保留原图”（确认选项 D）时传 `--image-fallback original`，重绘失败的图和上述照片在原位保留原图裁剪，块上记录 `fallback:{reason,source_sha256}`；回退前重新核对原图哈希，不一致则改为占位。需要去除扫描灰底或背面透字时可附加 `--clean-fallback`，原始哈希校验不变，生成白底清晰 PNG 并额外记录 `cleaned:true` 与 `cleaned_sha256`。该选项只用于 redraw，重试不得改变。
+- 照片逐张判断，结果写入 `simple_schematic`。主体单一、结构清楚、作答不依赖照片细节时设 true，按 scene 画成黑白线稿，宿主可生图时也可用 `allow_generative:true`。人物、比赛或自然场景、大量纹理、结构看不清、需从照片读取信息时设 false，不重绘。只画照片中可见的主体，不补环境、数据或标注。未判断的照片列在 `undecided_photos`，交付时说明保留了哪些照片及原因。模糊、遮挡的结构可按补写规则合理推断补画，补画内容在补写清单中按插图编号说明。redraw 模式下，relation 为 main／supporting 的 photo（未标 `simple_schematic:true` 且未获准生图）记为 `skipped_photo`，原位输出 `[…（照片）：未重绘]` 占位，不再静默删除。
+- 失败回退（自 0.7.0）：用户选择“重新绘制，失败或照片时保留原图”（确认选项 D）时传 `--image-fallback original`，重绘失败的图和上述照片在原位保留原图裁剪，块上记录 `fallback:{reason,source_sha256}`；回退前重新核对原图哈希，不一致则改为占位。需要去除扫描灰底或背面透字时可附加 `--clean-fallback`，原始哈希校验不变，生成白底清晰 PNG（照片只去偏色并线性拉伸，保留灰度层次）并额外记录 `cleaned:true` 与 `cleaned_sha256`。该选项只用于 redraw，重试不得改变。
 - 防轻易回退与子图拆分：不得仅因“器材数量多”或“串联装置长”就标记 `redrawable:false`。多面板装置（如 ①②③④ 实验装置组）优先拆为 `subfigures` 独立生成与局部回退；化学高频实验装置优先使用组件库（`funnel`、`separatory_funnel`、`thistle_funnel`、`distillation_flask`、`condenser`、`adapter`、`conical_flask`、`evaporating_dish`、`wash_bottle`、`combustion_tube`、`glass_rod`、`graduated_cylinder`、`dropper` 及扩展 `test_tube`）与 `glass_tube` 双线玻璃导管连接原语，并在进入 `pipeline.py run` 前使用 `figure_components.py preflight <candidates.json> --output-dir <目录>` 批量预检（不消耗正式重试预算）。
 - 复杂化学装置受控生图（v1.5.1+）：对于确需较高手绘表现力的复杂 `apparatus` 图，显式标注 `allow_generative:true` 且 `--image-format auto|png|both` 时允许接入宿主图像生成能力（`drawing:{"generated_png":"..."}`），导入前可用 `figure_components.py clean-image <源图> <目标> --mode generated` 规范化为白底黑线中性灰 PNG，且必须逐项人工/视觉复核温度计位置、进出水口箭头、长进短出深度及所有标注。
 
@@ -224,3 +222,10 @@ Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确�
 4. 受力图保持 force 类型。仅主体外形允许生图时，设 allow_generative 为真，并在 understanding.overlay_facts 中独立写 objects、arrows 和所需 labels。底图不带文字和箭头。叠加层中每个力用末端箭头直线，作用点分别提供 anchors 或 snap，检查方向、起点、对象及文字。纯位图不能替代。电路、读数、定量关系等沿用精确场景。
 5. 涉及导管深度的装置图在 understanding.tube_depths 独立列出管口与液面图元，例如 `[{"tube":"inlet","surface":"level","end":"last","submerged":true}]`。使用展开场景中 line 或 polyline 的编号。液面为水平两点，管口选 first 或 last（默认）。所选端点须在液面水平范围内，落在液面线上视为不确定。submerged 按原图写，禁止依据理想接法修正题设。高低、连通和密封仍需目视复核。
 6. retry 和 repair 沿用 --drawing f1=patch.json。只移动一处文字时，补丁为 `{"label_moves":{"force":[300,120]}}`，force 为原叠加层 label 图元的 id，坐标使用该层画布单位。该标注的旧备选位置会清除。替换整层则用 `{"overlay":{...}}`，提供完整 scene 和锚点。二者只能选一。底图从原台账绑定，禁止同时换图。底图改变须重新确认并用完整 drawing 更新。换层后重新定位、检查留白并复核。理解有变化仍走事实纠正。管路修改只提交受影响子图，联动项按原依赖组处理。
+
+## 1.7.2 附件异常与格式
+
+1. 附件缺失、截断、未规范化或与 `generated_sha256` 不符时，该图进入 `needs_retry`，不计入两次绘图机会。先找回原文件或规范化，再提交一次 `{"drawing":{...}}`。第二次仍无效即按已选方式回退。确认拿不到附件时直接写 `{"drawing":{"tool_unavailable":true}}`。其他图照常复核。
+2. 默认 auto 的任务，首轮用场景绘制的插画可在重试或返修时改用宿主位图，同组其他图保留 SVG。明确指定 svg 时仍拒绝位图。
+3. 已通过的图以自身摘要为准，底图文件之后丢失不影响其复核结论，但再次移动标注前须先恢复底图。
+4. 中断恢复、请求登记和依赖判断见[断点恢复](figure-resume.md)。

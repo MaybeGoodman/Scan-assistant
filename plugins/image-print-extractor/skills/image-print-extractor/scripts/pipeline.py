@@ -11,14 +11,16 @@ if __name__ == '__main__':
 
 from figure_accel import stage, measuring
 import exam_trace
+from functools import wraps
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
 from time import monotonic
-from _common import BLANK_LATEX, CHEMISTRY_FORMATS, OUTPUT_MODES, PASTE_TARGETS, RUN_ID, local_path, read_json, replace_atomic, sha256, write_new
+from _common import BLANK_LATEX, CHEMISTRY_FORMATS, OUTPUT_MODES, PASTE_TARGETS, RUN_ID, local_path, lock_active, read_json, replace_atomic, sha256, task_lock, write_new
 from confirmation import STRATEGIES, strategy_for
 from figure_drawing import IMAGE_FORMATS, check_black_white, compose_group_tiles, normalize_image_format, render as render_figure, render_placeholder_svg_tile, render_placeholder_tile
 from select_content import CATEGORIES, SCOPES, select_file
@@ -43,6 +45,22 @@ def rel(base, path):
     return Path(path).resolve().relative_to(base).as_posix()
 
 
+def lock_file(state_path):
+    state_path = Path(state_path)
+    return state_path.with_name(state_path.name.replace('.state.json', '') + '.lock')
+
+
+def exclusive(command):
+    """One process at a time per run. The operating system frees the lock when a process is killed."""
+    @wraps(command)
+    def wrapped(state_path, *args, **kwargs):
+        if not Path(state_path).is_file():
+            return command(state_path, *args, **kwargs)  # load_run reports the missing state.
+        with task_lock(lock_file(Path(state_path).resolve())):
+            return command(state_path, *args, **kwargs)
+    return wrapped
+
+
 class Run:
     """File layout and state for one run id; all outputs are created exclusively."""
 
@@ -50,6 +68,7 @@ class Run:
         self.base, self.id = Path(base).resolve(), run_id
         self.work = self.base / f'{run_id}-work'
         self.state_path = self.work / f'{run_id}.state.json'
+        self.lock_path = lock_file(self.state_path)
 
     def at(self, name):
         return self.base / f'{self.id}.{name}'
@@ -184,6 +203,137 @@ def reconcile_figures(document):
     removed = [f.get('figure_id') for f in task['figures'] if f.get('figure_id') not in present]
     task['figures'] = [f for f in task['figures'] if f.get('figure_id') in present]
     return document, removed
+
+
+def set_aside(run, paths):
+    """Move leftovers of a killed command out of the way; nothing a user might need is deleted."""
+    paths = [path for path in map(Path, paths) if path.exists()]
+    if not paths:
+        return []
+    root = run.work / 'interrupted'
+    number = 1
+    while (root / str(number)).exists():
+        number += 1
+    folder = root / str(number)
+    folder.mkdir(parents=True)
+    moved = []
+    for index, path in enumerate(paths):
+        target = folder / (path.name if not (folder / path.name).exists() else f'{index}-{path.name}')
+        shutil.move(str(path), str(target))
+        moved.append(rel(run.base, target))
+    return moved
+
+
+def orphan_images(run, ledger):
+    """Image files that no saved ledger attempt mentions: a command was killed between drawing and saving."""
+    known, composed = set(), {}
+
+    def collect(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, str):
+            known.add(value)
+
+    for record in ledger['records']:
+        collect(record)
+        composed[record['figure_id']] = len(record.get('composite_attempts', []))
+    result = []
+    for folder in (run.images(), *sorted(run.work.glob('review-previews*'))):
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.iterdir()):
+            if not path.is_file() or rel(run.base, path) in known:
+                continue
+            # Placeholder and cleaned tiles belong to a composite attempt; the ledger keeps only their digest.
+            tile = re.match(r'(?:figure|fallback-clean)-(.+)-c(\d+)\.', path.name)
+            owners = [fid for fid in composed if tile and tile[1].startswith(fid + '-')]
+            if owners and int(tile[2]) <= composed[max(owners, key=len)]:
+                continue
+            if path.name.startswith('fallback-clean-') and not tile:
+                continue  # Rewritten from the verified original on every assembly.
+            result.append(path)
+    return result
+
+
+def _same_word(left, right):
+    """Same Word parts, ignoring package timestamps and document properties."""
+    from zipfile import BadZipFile, ZipFile
+    try:
+        with ZipFile(left) as a, ZipFile(right) as b:
+            names = sorted(set(a.namelist()) - {'docProps/core.xml'})
+            return names == sorted(set(b.namelist()) - {'docProps/core.xml'}) and all(
+                a.read(name) == b.read(name) for name in names)
+    except (BadZipFile, OSError, KeyError):
+        return False
+
+
+def publish(staged, output):
+    """Put a finished file under its delivery name once. Never replaces a file this task did not write."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        data = output.read_bytes()
+        if sha256(output) == sha256(staged) or _same_word(output, staged):
+            return
+        if not staged.read_bytes().startswith(data):
+            raise FileExistsError(str(output))
+        output.unlink()  # A truncated copy of these very bytes.
+    try:
+        os.link(staged, output)
+    except FileExistsError:
+        raise
+    except OSError:  # Other volume or no hard links.
+        with output.open('xb') as target, staged.open('rb') as source:
+            shutil.copyfileobj(source, target)
+
+
+def _export_word(run, state, source, output, report, pending, extra):
+    """Export to the work directory, record its digest, then publish, so a killed export is never redone blindly."""
+    from export_docx import export_docx
+    options = state['options']
+    staged = run.work / f'{report.name[:-len(".json")]}.staged.docx'
+    previous = state.get('pending_export') or {}
+    digest = previous.get('sha256')
+    ready = (digest and all(previous.get(key) == value for key, value in pending.items()) and report.is_file()
+             and any(path.is_file() and sha256(path) == digest for path in (staged, output)))
+    if ready:
+        pending = previous
+    else:
+        set_aside(run, [staged, report])
+        state['pending_export'] = pending
+        run.save(state)
+        try:
+            export_docx(source, staged, word_confirmed=options['word_confirmed'] is True, report_path=report,
+                        output_mode=options.get('output_mode', 'original'),
+                        chemistry_format=options.get('chemistry_format', 'native'), extra_review=extra)
+        except Exception:
+            state.pop('pending_export', None)
+            raise
+        pending['sha256'] = sha256(staged)
+        run.save(state)
+    if staged.is_file():
+        try:
+            publish(staged, output)
+        except FileExistsError:
+            state.pop('pending_export', None)
+            for path in (staged, report):
+                path.unlink(missing_ok=True)
+            raise
+    return read_json(report)
+
+
+def _claim_folder(run, state, output, report, pending):
+    """HTML/image folders: what a killed export left in a folder it had claimed as new is moved aside."""
+    previous = state.get('pending_export') or {}
+    if all(previous.get(key) == value for key, value in pending.items()):
+        set_aside(run, [output, report])
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError('Output directory must be new or empty')
+    state['pending_export'] = pending
+    run.save(state)
 
 
 def selection_review(run, state):
@@ -367,24 +517,23 @@ def export_result(run, state, source, output=None, report_name='word.review.json
     output = Path(output or options['output']).resolve()
     mode = options.get('output_mode', 'original')
     extra = selection_review(run, state)
+    pending = {'source': rel(run.base, source), 'output': str(output), 'report_name': report_name}
     if options['format'] == 'images':
-        result = export_images_only(source, output, run.base)
         report = run.inwork(report_name.replace('word', 'images'))
+        _claim_folder(run, state, output, report, pending)
+        result = export_images_only(source, output, run.base)
         write_new(report, result)
     elif options['format'] == 'html':
         from export_page import export_result as export_html
+        report = run.inwork(report_name.replace('word', 'html'))
+        _claim_folder(run, state, output, report, pending)
         result = export_html(source, output, output_mode=mode, extra_review=extra,
                              paste_target=options.get('paste_target', 'axmath'),
                              blank_latex=options.get('blank_latex', 'underline'))
-        report = run.inwork(report_name.replace('word', 'html'))
         write_new(report, {key: value if not isinstance(value, Path) else str(value) for key, value in result.items()})
     else:
-        from export_docx import export_docx
         report = run.inwork(report_name)
-        export_docx(source, output, word_confirmed=options['word_confirmed'] is True, report_path=report,
-                    output_mode=mode, chemistry_format=options.get('chemistry_format', 'native'),
-                    extra_review=extra)
-        result = read_json(report)
+        result = _export_word(run, state, source, output, report, pending, extra)
     state['files']['export_source'] = rel(run.base, source)
     state['files']['export_report'] = rel(run.base, report)
     state.update(status='completed', output=str(output), delivery=result['delivery'],
@@ -395,6 +544,7 @@ def export_result(run, state, source, output=None, report_name='word.review.json
                                 '把确认结果写成 resolutions 文件并运行 pipeline.py finalize 生成正式成品')
     else:
         state['next_action'] = '交付 output（正式成品）；如有失败插图，只简短说明对应位置无法可靠重绘'
+    state.pop('pending_export', None)
     if options['format'] == 'docx' and options.get('visual_review'):
         state['visual_delivery'] = {'delivery': state['delivery'], 'next_action': state['next_action']}
         state['visual_output_sha256'] = sha256(output)
@@ -404,8 +554,17 @@ def export_result(run, state, source, output=None, report_name='word.review.json
         state.update(status='render_blocked', delivery='partial', step='visual_review',
                      next_action='Run pipeline.py render --state <state> to resume this pending Word render')
         run.save(state)
+        _drop_staged(run)
         return _render_word(run, state)
+    run.save(state)
+    _drop_staged(run)
     return state
+
+
+def _drop_staged(run):
+    """Only after the state names the published file is the private copy redundant."""
+    for path in run.work.glob(f'{run.id}.*.staged.docx'):
+        path.unlink(missing_ok=True)
 
 
 def verify_figure_inputs(run, state):
@@ -455,6 +614,7 @@ def _render_word(run, state):
     return _visual_status(run, state, record, ledger)
 
 
+@exclusive
 def render_command(state_path):
     run, state = load_run(state_path)
     if state['status'] not in {'render_blocked', 'awaiting_visual_review'}:
@@ -462,6 +622,7 @@ def render_command(state_path):
     return guarded(run, state, lambda: _render_word(run, state), resumable=True, command='render')
 
 
+@exclusive
 def visual_review_command(state_path, reviews_path):
     from docx_render_review import submit_reviews
 
@@ -602,8 +763,9 @@ def run_command(candidates, run_id, *, source, scope='main', preserve=(), includ
     if trace_figures or inventory_path is not None:
         state["options"]["trace_figures"] = True
     run.work.mkdir(parents=True)
-    run.save(state)
-    return guarded(run, state, lambda: _run(run, state, candidates), command='run')
+    with task_lock(run.lock_path):
+        run.save(state)
+        return guarded(run, state, lambda: _run(run, state, candidates), command='run')
 
 
 def _run(run, state, candidates):
@@ -639,6 +801,8 @@ def _run(run, state, candidates):
     write_new(text_output, text_document(document))
     state['files']['text_reviewed'] = rel(run.base, text_output)
     state['uncertain_figures'] = decision.get('uncertain_figures', [])
+    if decision.get('undecided_photos'):
+        state['undecided_photos'] = decision['undecided_photos']
     ledger = generate(document, run.base, run.images(), mode=options['image_mode'], font_path=options['font'],
                       redraw_strategy=strategy,
                       image_fallback=options.get('image_fallback'),
@@ -663,6 +827,7 @@ def _run(run, state, candidates):
     return finish_figures(run, state, result, ledger, 1)
 
 
+@exclusive
 def review_command(state_path, reviews_path):
     run, state = load_run(state_path)
     if state['status'] != 'awaiting_review':
@@ -678,6 +843,7 @@ def _review(run, state, reviews_path):
     reviews = read_json(reviews_path) if reviews_path is not None else []
     lf = local_path(run.base, state['files']['ledger'])
     ledger = read_json(lf)
+    set_aside(run, orphan_images(run, ledger))
     try:
         result, ledger = complete(ledger, reviews, run.base, font_path=state['options'].get('font'))
     except ReviewSubmissionError as exc:
@@ -702,19 +868,70 @@ def _review(run, state, reviews_path):
     return finish_figures(run, state, result, ledger, attempt)
 
 
+@exclusive
 def continue_command(state_path):
-    """Finish an interrupted transition using the durable ledger and existing receipts."""
+    """Finish a killed or pending transition from durable records. Safe to repeat; never calls the host."""
     run, state = load_run(state_path)
-    if state['status'] in {'awaiting_visual_review', 'render_blocked'}:
+    status = state['status']
+    pending = state.get('pending_export')
+    if pending:
+        return guarded(run, state, lambda: export_result(
+            run, state, local_path(run.base, pending['source']), output=pending['output'],
+            report_name=pending['report_name']), resumable=True, command='continue')
+    if status == 'completed':
+        return state
+    if status == 'running':
+        return _restart(run, state)
+    if status == 'render_blocked':
         return render_command(state_path)
-    if state['status'] != 'awaiting_review':
-        raise ValueError('No pending continuation for this run')
+    if status == 'awaiting_visual_review':
+        ledger = local_path(run.base, state['files']['render_ledger'])
+        record = read_json(ledger) if ledger.is_file() else {}
+        if (not record.get('pages') or record.get('input_sha256') != state['visual_output_sha256']
+                or sha256(state['output']) != state['visual_output_sha256']
+                or not all(Path(page['path']).is_file() for page in record['pages'] if page.get('path'))):
+            return render_command(state_path)
+
+        def refresh():
+            verify_figure_inputs(run, state)
+            return _visual_status(run, state, record, ledger)
+        return guarded(run, state, refresh, resumable=True, command='continue')
+    if status == 'needs_retry':
+        source = unsaved_retry(run, state)
+        if source is None:
+            raise ValueError('没有中断的重试；请按 needs_retry 提交修正后的绘图')
+        return guarded(run, state, lambda: _retry(run, state, source), resumable=True, command='continue')
+    if status != 'awaiting_review':
+        raise ValueError(f'当前状态为 {status}，没有可继续的步骤')
     ledger = read_json(local_path(run.base, state['files']['ledger']))
     if review_template(ledger)['reviews']:
         raise ValueError('Host figure reviews are still pending')
     return guarded(run, state, lambda: _review(run, state, None), resumable=True, command='continue')
 
 
+def unsaved_retry(run, state):
+    """A correction that was accepted, but whose attempt never reached the state file."""
+    source = run.at(f'figure-source.a{state["attempt"] + 1}.json')
+    return source if state['status'] == 'needs_retry' and source.is_file() else None
+
+
+def _restart(run, state):
+    """Redo the deterministic local pass of a run killed before its first ledger was usable."""
+    if state.get('parent_run_id') and 'repair_request' not in state['files']:
+        raise ValueError('该返修由旧版本启动且未保存补丁，无法自动继续；请用新的 run-id 重新提交 repair')
+    kept = {run.state_path.name, run.lock_path.name, 'interrupted', 'metrics.json', 'figure-events.json',
+            run.inwork('repair-request.json').name}
+    if not state.get('parent_run_id'):
+        set_aside(run, [run.at(name) for name in ('reviewed.json', 'text-reviewed.json')])
+    set_aside(run, [run.at('figure-source.json'), run.at('figures-reviewed.json'), run.images(),
+                    *(path for path in sorted(run.work.iterdir()) if path.name not in kept)])
+    if state.get('parent_run_id'):
+        return guarded(run, state, lambda: _repair(run, state), command='repair')
+    candidates = local_path(run.base, state['inputs']['candidates'])
+    return guarded(run, state, lambda: _run(run, state, candidates), command='run')
+
+
+@exclusive
 def retry_command(state_path, source=None, drawings=None):
     run, state = load_run(state_path)
     if state['status'] != 'needs_retry':
@@ -725,6 +942,9 @@ def retry_command(state_path, source=None, drawings=None):
         return guarded(run, state, lambda: _retry(run, state, Path(source).resolve()), resumable=True, command='retry')
 
     def retry_patched():
+        leftover = unsaved_retry(run, state)
+        if leftover:
+            set_aside(run, [leftover])
         target = patch_drawings(run, state, drawings)
         try:
             return _retry(run, state, target)
@@ -814,7 +1034,15 @@ def resume(directory):
             _, state = load_run(path)
             row = {'run_id': state['run_id'], 'status': state['status'], 'next_action': state.get('next_action'),
                    'state': str(path)}
-            if state['status'] == 'awaiting_review' and state['files'].get('ledger'):
+            active = lock_active(lock_file(path))
+            if active:
+                row.update(active=True, next_action='另一个进程正在处理该任务，等待它结束')
+            elif state['status'] == 'running' or state.get('pending_export') or unsaved_retry(
+                    Run(state['base'], state['run_id']), state):
+                row.update(interrupted=True, next_action='上次命令中途退出；运行 pipeline.py continue --state <state> '
+                                                         '从已保存的步骤继续，不会重新请求宿主')
+            if state['status'] == 'awaiting_review' and state['files'].get('ledger') and not (
+                    active or row.get('interrupted')):
                 ledger = read_json(local_path(state['base'], state['files']['ledger']))
                 rows = review_template(ledger)['reviews']
                 row['view_files'] = [item['view_files'] for item in rows]
@@ -858,7 +1086,17 @@ def resume(directory):
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 variant_runs.append({'ledger': str(path), 'error': f'无法读取：{exc}'})
     runs.sort(key=lambda row: row.get('status') == 'completed')
-    return {'runs': runs, 'batches': batches, 'variants': variant_runs}
+    result = {'runs': runs, 'batches': batches, 'variants': variant_runs}
+    request_files = sorted({*directory.glob('figure-requests.json'), *directory.glob('*/figure-requests.json')})
+    if request_files:
+        import host_requests
+        result['host_requests'] = []
+        for path in request_files:
+            try:
+                result['host_requests'].append({'ledger': str(path), **host_requests.overview(path.parent)})
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                result['host_requests'].append({'ledger': str(path), 'error': f'无法读取：{exc}'})
+    return result
 
 
 def _retry(run, state, source):
@@ -867,6 +1105,7 @@ def _retry(run, state, source):
     previous = read_json(run.base / state['files']['reviewed_ledger'])
     document = read_json(source)
     attempt = state['attempt'] + 1
+    set_aside(run, orphan_images(run, previous))
     check_retry_inputs(previous, document, run.base)
     # generate() enforces: same task, mode and text; unchanged understanding/association; retry limit.
     ledger = generate(document, run.base, run.images(), mode=state['options']['image_mode'],
@@ -943,35 +1182,48 @@ def repair_command(state_path, new_run_id, *, targets, drawings=None, fact_corre
     if prev_state['files'].get('selection_report'):
         state['files']['selection_report'] = prev_state['files']['selection_report']
     new_run.work.mkdir(parents=True)
-    new_run.save(state)
-
-    def _do_repair():
-        ledger = prepare_repair(
-            prev_ledger, new_run.base, new_run.images(),
-            targets=targets, updated_drawings=loaded_drawings, updated_layouts=loaded_layouts,
-            fact_correction=fact_correction, font_path=new_options.get('font'),
-            preview_dir=new_run.preview_dir(),
-        )
-        source = new_run.at('figure-source.json')
-        write_new(source, ledger['document'])
-        state['files']['figure_source'] = rel(new_run.base, source)
-        state['task_version'] = ledger['task_version']
-        replace_atomic(new_run.inwork('attempt1.json'), ledger)
-        if any(r['state'] in {'awaiting_validation', 'awaiting_composite_validation'} for r in ledger['records']):
-            return awaiting(state, new_run, ledger, 1)
-        result, done_ledger = complete(ledger, [], new_run.base, font_path=new_options.get('font'))
-        reviewed_ledger = new_run.inwork('reviewed1.json')
-        replace_atomic(reviewed_ledger, done_ledger)
-        state['files']['reviewed_ledger'] = rel(new_run.base, reviewed_ledger)
-        if done_ledger['status'] == 'needs_retry':
-            return retry_needed(state, new_run, done_ledger, 1, reviewed_ledger)
-        state['attempt'] = 1
-        state['step'] = 'export'
-        return finish_figures(new_run, state, result, done_ledger, 1)
-
-    return guarded(new_run, state, _do_repair, command='repair')
+    with task_lock(new_run.lock_path):
+        request = new_run.inwork('repair-request.json')
+        write_new(request, {'schema_version': 1, 'parent_ledger': prev_state['files']['reviewed_ledger'],
+                            'parent_sha256': sha256(prev_run.base / prev_state['files']['reviewed_ledger']),
+                            'targets': list(targets), 'drawings': loaded_drawings, 'layouts': loaded_layouts,
+                            'fact_correction': fact_correction})
+        state['files']['repair_request'] = rel(new_run.base, request)
+        new_run.save(state)
+        return guarded(new_run, state, lambda: _repair(new_run, state), command='repair')
 
 
+def _repair(run, state):
+    """Draw the saved repair request, so a killed repair can be continued without the caller's patch files."""
+    request = read_json(local_path(run.base, state['files']['repair_request']))
+    parent = local_path(run.base, request['parent_ledger'])
+    if sha256(parent) != request['parent_sha256']:
+        raise ValueError('返修依据的原台账已变化，请重新发起 repair')
+    font = state['options'].get('font')
+    ledger = prepare_repair(
+        read_json(parent), run.base, run.images(),
+        targets=request['targets'], updated_drawings=request['drawings'], updated_layouts=request['layouts'],
+        fact_correction=request['fact_correction'], font_path=font, preview_dir=run.preview_dir(),
+    )
+    source = run.at('figure-source.json')
+    write_new(source, ledger['document'])
+    state['files']['figure_source'] = rel(run.base, source)
+    state['task_version'] = ledger['task_version']
+    replace_atomic(run.inwork('attempt1.json'), ledger)
+    if any(r['state'] in {'awaiting_validation', 'awaiting_composite_validation'} for r in ledger['records']):
+        return awaiting(state, run, ledger, 1)
+    result, done_ledger = complete(ledger, [], run.base, font_path=font)
+    reviewed_ledger = run.inwork('reviewed1.json')
+    replace_atomic(reviewed_ledger, done_ledger)
+    state['files']['reviewed_ledger'] = rel(run.base, reviewed_ledger)
+    if done_ledger['status'] == 'needs_retry':
+        return retry_needed(state, run, done_ledger, 1, reviewed_ledger)
+    state['attempt'] = 1
+    state['step'] = 'export'
+    return finish_figures(run, state, result, done_ledger, 1)
+
+
+@exclusive
 def finalize_command(state_path, resolutions_path, output, *, visual_review=None):
     """Re-export with host/user review resolutions; every key must match a current review item."""
     run, state = load_run(state_path)
@@ -1006,18 +1258,19 @@ def _finalize(run, state, resolutions_path, output):
     attempt = sum(1 for p in run.work.iterdir() if re.fullmatch(re.escape(run.id) + r'\.final\d+\.json', p.name)) + 1
     final_source = run.at(f'final{attempt}-source.json')
     record = run.inwork(f'final{attempt}.json')
+    set_aside(run, [final_source])  # Without its record this belongs to a killed finalize.
     created = []
     try:
         write_new(final_source, document)
         created.append(final_source)
         write_new(record, {'resolutions': str(resolutions_path), 'resolutions_sha256': sha256(resolutions_path)})
         created.append(record)
+        state['files']['finalize'] = rel(run.base, record)
         state = export_result(run, state, final_source, output=output, report_name=f'final{attempt}.word.review.json')
     except Exception:
         for path in created:
             path.unlink(missing_ok=True)
         raise
-    state['files']['finalize'] = rel(run.base, record)
     return state
 
 
@@ -1108,7 +1361,7 @@ def summary(state):
     keys = ('status', 'delivery', 'open_review_items', 'output_mode', 'run_id', 'parent_run_id', 'task_version',
             'repaired_targets', 'visual_review', 'composite_retries', 'next_action', 'output', 'view_files', 'needs_retry', 'render_errors', 'missing_reviews',
             'reused_figures', 'redrawn_figures', 'failed_figures', 'skipped_photos', 'fallback_figures', 'fallback_errors',
-            'figures_removed_by_selection', 'uncertain_figures', 'selection_needs_review', 'error')
+            'figures_removed_by_selection', 'uncertain_figures', 'undecided_photos', 'selection_needs_review', 'error')
     result = {k: state[k] for k in keys if k in state}
     result['state'] = str(Path(state['base']) / f'{state["run_id"]}-work' / f'{state["run_id"]}.state.json')
     return result

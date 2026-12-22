@@ -113,7 +113,8 @@ def figure_assets(base, block):
     if block.get('svg_path'):
         raise ValueError('SVG companion needs validated redraw provenance')
     if 'fallback' in block:
-        if sha256(image) != block['fallback']['source_sha256']:
+        # A cleaned crop has its own recorded bytes; the original digest was verified before cleaning.
+        if sha256(image) != block['fallback'].get('cleaned_sha256', block['fallback']['source_sha256']):
             raise ValueError('回退原图与记录的哈希不一致，原图可能已被修改')
     return image, svg
 

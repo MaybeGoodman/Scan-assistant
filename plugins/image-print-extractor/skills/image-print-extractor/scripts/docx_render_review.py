@@ -98,6 +98,13 @@ def _word_pdf(source, pdf, timeout):
         raise RenderBlocked(f'Microsoft Word COM export failed ({detail.strip()[:300] or type(exc).__name__})') from exc
 
 
+def _lacks_math(soffice):
+    """True only when Writer is installed beside this binary and the formula module is not; unknown layouts pass."""
+    folder = Path(soffice).resolve().parent
+    names = {path.name.lower() for path in folder.iterdir()} if folder.is_dir() else set()
+    return bool(names & {'libswlo.so', 'swlo.dll'}) and not names & {'libsmlo.so', 'smlo.dll'}
+
+
 def _libreoffice_pdf(source, pdf, timeout):
     soffice = shutil.which('soffice') or shutil.which('libreoffice')
     if not soffice and os.name == 'nt':
@@ -114,7 +121,8 @@ def _libreoffice_pdf(source, pdf, timeout):
     subprocess.run([soffice, '-env:UserInstallation=' + profile, '--headless',
                     '--convert-to', 'pdf', '--outdir', str(pdf.parent), str(source)],
                    capture_output=True, timeout=timeout, check=True)
-    return {'version': identity}
+    # Recorded only when missing, so page evidence from complete installations stays comparable.
+    return {'version': identity, **({'math': False} if _lacks_math(soffice) else {})}
 
 
 def _font_paths():
@@ -155,7 +163,7 @@ def _font_fingerprint():
 
 
 def _page_signature(pdf, index, page):
-    """Hash a self-contained PDFium page including referenced resources, omitting only random trailer IDs."""
+    """Hash a self-contained PDFium page and its resources, without the export time and random trailer IDs."""
     from io import BytesIO
     import pypdfium2 as pdfium
     try:
@@ -167,6 +175,8 @@ def _page_signature(pdf, index, page):
         if not sep:
             return None
         trailer = re.sub(rb'/ID\s*\[\s*<[A-Fa-f0-9]+>\s*<[A-Fa-f0-9]+>\s*\]', b'', trailer)
+        # PDFium stamps the temporary document with the current second; that is not page content.
+        body = re.sub(rb'/CreationDate\s*\(D:[^)]*\)', b'', body)
         geometry = repr((page.get_size(), page.get_bbox(), page.get_rotation())).encode()
         return digest(body + sep + trailer + geometry).hexdigest()
     except (AttributeError, ValueError, RuntimeError, OSError, TypeError):
@@ -270,6 +280,18 @@ def structure_report(source):
     return {'status': 'FAIL' if problems else 'PASS', 'problems': problems}
 
 
+MISSING_MATH = ('本机 LibreOffice 未安装公式组件（libreoffice-math），页面中的公式会显示为空白。'
+                '安装后重新渲染，或改用 Microsoft Word；不得把公式空白的页面判为通过。')
+
+
+def _has_formulas(source):
+    try:
+        with ZipFile(source) as package:
+            return b'<m:oMath' in package.read('word/document.xml')
+    except (BadZipFile, KeyError, OSError):
+        return True
+
+
 def comparison_warnings(source):
     """Flag possible symbol-font substitution without changing the OMML or preview."""
     from lxml import etree
@@ -322,6 +344,8 @@ def render_review(source, ledger, *, renderer=None, dpi=200, previous=None, time
                            'pypdfium2': version('pypdfium2'), 'pdfium': str(pdfium.PDFIUM_INFO), 'dpi': dpi}
             if renderer == 'libreoffice':
                 warnings = comparison_warnings(source)
+                if engine.get('math') is False and _has_formulas(source):
+                    warnings = [MISSING_MATH, *warnings]
                 if warnings:
                     record['warnings'] = warnings
                     environment['comparison_review'] = 1

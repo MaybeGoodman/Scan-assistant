@@ -29,7 +29,7 @@ def classify(reason):
         ('blank_ink', ('protected blank', 'blank region')),
         ('source_unclear', ('cannot be reliably', 'uncertain', '模糊')),
         ('host_unavailable', ('tool_unavailable', '宿主无可用')),
-        ('attachment_missing', ('no such file', 'not found', 'missing file', 'does not exist', '不存在文件')),
+        ('attachment_missing', ('host attachment', 'no such file', 'not found', 'missing file', 'does not exist', '不存在文件')),
         ('collision', ('collision', 'overlap', '净空', '重叠', 'clear label', 'registration', '遮挡')),
         ('data_conflict', ('contradict', 'mismatch', 'differs', 'key point', '关键数据', '连接', '不一致')),
         ('review_rejected', ('visual review', 'review submission')),

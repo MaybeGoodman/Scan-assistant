@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 from _common import sha256
 
 SVG = 'http://www.w3.org/2000/svg'
@@ -234,6 +234,10 @@ def _element_tokens(word):
     return tokens
 
 
+# Unambiguous textbook reagents made only of one-letter symbols; other letter pairs stay geometry labels.
+PLAIN_FORMULAS = {'KI', 'KOH', 'KSCN'}
+
+
 def looks_chemical(runs):
     """Element symbols stay upright. Recognised: two-letter IUPAC element symbols (Na, Cl, Fe),
     multi-element groups before a numeric subscript (CO2, SO4), or an element followed by a numeric
@@ -244,7 +248,7 @@ def looks_chemical(runs):
         if script == 'normal':
             for word in re.findall(r'[A-Za-z]+', text):
                 tokens = _element_tokens(word)
-                if tokens and any(len(tok) == 2 for tok in tokens):
+                if word in PLAIN_FORMULAS or tokens and any(len(tok) == 2 for tok in tokens):
                     return True
             following = runs[index + 1] if index + 1 < len(runs) else None
             if (following and following.get('script', 'normal') == 'sub'
@@ -1486,12 +1490,13 @@ def verify_unchanged_svg_regions(old_svg, old_regions_svg, new_svg, new_regions_
 
 
 def clean_scan_image(source_path, output_path, *, mode='fallback', overwrite=False):
-    """Remove paper gray background / reverse-side bleed-through (fallback) or normalize AI line art (generated).
+    """Remove paper gray background / reverse-side bleed-through (fallback), normalize AI line art (generated),
+    or only neutralize the colour cast of a photo and stretch its range linearly (photo keeps every gray tone).
 
     Uses pure Pillow (no extra dependencies). Output is always an opaque neutral-gray RGB PNG.
     """
-    if mode not in {'fallback', 'generated'}:
-        raise ValueError(f'clean_scan_image mode 只能为 fallback 或 generated，收到 {mode!r}')
+    if mode not in {'fallback', 'generated', 'photo'}:
+        raise ValueError(f'clean_scan_image mode 只能为 fallback、generated 或 photo，收到 {mode!r}')
     source_path, output_path = Path(source_path), Path(output_path)
     if output_path.exists() and not overwrite:
         raise FileExistsError(output_path)
@@ -1520,6 +1525,8 @@ def clean_scan_image(source_path, output_path, *, mode='fallback', overwrite=Fal
             cleaned = Image.frombytes('L', (w, h), bytes(out_buf))
             # Mild isolated-speck cleanup on very small single dark pixels via gentle median isn't applied
             # so thin punctuation / ticks / dots remain untouched.
+        elif mode == 'photo':
+            cleaned = ImageOps.autocontrast(gray, cutoff=1)  # Thresholding would turn halftones into noise.
         else:
             lo, hi = 90, 230
             span = hi - lo

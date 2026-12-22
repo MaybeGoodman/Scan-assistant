@@ -85,6 +85,6 @@ python <skill-dir>/scripts/docx_render_review.py result.docx --ledger work/resul
 
 原题版审计用 `--original`，学生版省略。固定回归可用 `--baseline-docx` 或 `--baseline-signature`；`--dump-signature` 写出基准签名。审计逐块核对空白、可编辑公式、表格网格、图件尺寸、裁剪、旋转和定位。
 
-默认在 Windows 用 Word，在其他平台用可用的 LibreOffice。复核者查看全部首次生成的 200 DPI 整页 PNG，核对题序、公式、表格、图片、遮挡和断页，按页填模板后提交。修订时给 `--previous` 前次页级台账，只有同环境下 RGB 像素、分页衔接均一致及此前宿主已通过的页才可免看。 `--renderer pdf` 可检查已有 PDF 的页面像素和视觉复核记录。Microsoft Word 缺失或不可调用时，Word 渲染报告 `BLOCKED`，保留单独的结构审计结果。
+默认在 Windows 用 Word，在其他平台用可用的 LibreOffice。复核者查看全部首次生成的 200 DPI 整页 PNG，核对题序、公式、表格、图片、遮挡和断页，按页填模板后提交。修订时给 `--previous` 前次页级台账，只有同环境下 RGB 像素、分页衔接均一致及此前宿主已通过的页才可免看。 LibreOffice 须装有公式组件（libreoffice-math），缺少时台账会告警，公式空白的页面不得判通过。`--renderer pdf` 可检查已有 PDF 的页面像素和视觉复核记录。Microsoft Word 缺失或不可调用时，Word 渲染报告 `BLOCKED`，保留单独的结构审计结果。
 
 交付最终 `.docx` 下载链接，不附整份 JSON、OCR 日志或页面 PNG，除非用户要求。交付状态为 `draft` 时，链接旁用一句话说明这是待复核草稿及待复核的位置。没有文件生成能力时说明限制，不改成交付 HTML 冒充 Word。

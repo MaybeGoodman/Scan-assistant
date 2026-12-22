@@ -17,7 +17,7 @@ description: 提取图片或 PDF 的主体印刷内容，过滤无关广告、�
 两项都不缺时直接处理。缺图片处理时，先做插图预扫描：浏览全部（或用户指定的）页面，只判断是否有有效教学插图、大约几张，不做转录；没有有效插图就不问图片问题。仍有缺项时，在**一条消息中一次性询问全部缺项**，等待回答后再一次性完成文字、公式、表格、图片和导出：
 
 - 必须优先调用宿主选项工具（如 request_user_input_async），一次呈现全部缺项，每题单选。用 `confirmation.py questions --count 8 --word` 生成问题（8 换为预扫组数，只有缺 PDF 格式时加 --word，图片已答加 --no-image）。逐项用固定 ID 加标签展示，不改写或重排，不以推荐项代替用户确认。
-- 仅无组件时用同一菜单编号展示。格式 A 生成可编辑 Word（.docx）／B 直接输出提取内容。图片按 D 按题意重绘，失败或照片保留原图（推荐）／A 按题意重绘，失败处留占位／C 保留原图／B 省略插图展示，注明组数。字母与位置无关。示例答复 1A 2D。
+- 仅无组件时用同一菜单编号展示。格式 A 生成可编辑 Word（.docx）／B 直接输出提取内容。图片按 D 按题意重绘，失败或复杂照片保留原图（推荐）／A 按题意重绘，失败处留占位／C 保留原图／B 省略插图展示，注明组数。字母与位置无关。示例答复 1A 2D。
 - 重绘默认 `--redraw-strategy semantic`，明确要求忠实还原、按原图保持比例时用 `faithful`。不额外询问策略。将解析结果传给流水线，续跑直接沿用任务选项。按题意自行生成图片、把图重新生成等已属授权。
 - 只缺一项时只问一项。
 
@@ -69,7 +69,7 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 
    遇到带刻度的实验图、分段图、柱状图或作答留白，按下方专项规则先记录原图数据和留白。电路按适用范围选 series、parallel 或 physical 简写，定量曲线用 axes 和 plots 并独立核对关键点，同题器材优先共享 scene_templates；复杂教学插图需要精确标注时，优先让宿主生成无字主体，再按锚点叠加程序图层，可限定箭头吸附范围和文字候选位置。涉及这些操作或分组复核时按需读取[模板、分层绘制与复核](references/figure-p1.md)。不要在单次任务中反复加载完整规范。
 
-   在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。按当前任务的实测能力填写 `figure_task.host_image`，默认 unknown。逐项检查 `host_image_jobs`，有 check_capability 时先确认能力。background_only 为真时只画无字主体。查看原图并在可用时实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。仅移动标注时用 `label_moves`，见[局部返修](references/figure-redraw.md)，不重发底图。
+   在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。按当前任务的实测能力填写 `figure_task.host_image`，默认 unknown。逐项检查 `host_image_jobs`，有 check_capability 时先确认能力。background_only 为真时只画无字主体。每次调用前后按[请求登记](references/figure-resume.md)执行 send、receive，中断后不盲目重发。查看原图并在可用时实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。仅移动标注时用 `label_moves`，见[局部返修](references/figure-redraw.md)，不重发底图。
 
    文件导出（HTML／Word／纯图）优先使用流水线一次完成筛选、图片处理与导出：
 
@@ -84,11 +84,11 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
    - `awaiting_visual_review`：只读取 `visual_review.pending_page_files` 中的整页 PNG。首次 Word 交付须看全卷。逐页对照文档与题面后，把模板填好并另存，用 `pipeline.py visual-review --state <state> --reviews <文件>` 提交。
    - `render_blocked`：查看结构审计和渲染原因。本机 Microsoft Word 或显式选用的 LibreOffice 可用后，运行 `pipeline.py render --state <state>`。按实际状态报告证据，等待通过才交付正式文件。
    - 交付后局部返修或事实纠正：运行 `pipeline.py repair --state <已完成state> --run-id <新run-id> --target <figure_id[:subfigure_id]> --drawing <target>=<文件> [--fact-correction <文件>] --output <新输出>`，未修改分区直接复用并做像素级不变校验。整组布局补丁使用 `{"layout": {...}}`；跨轮用 `--reuse-from` 复用通过等价键和实际文件校验的图件。
-   - `error`：按信息修复后重试。
+   - `error`：按信息修复后重试。命令中途退出（状态仍为 `running`，或概览标 `interrupted`）时，运行 `pipeline.py continue --state <state>`，可重复执行，不会重新请求宿主。
 
    `--source` 为原始 PDF 或图片（超过 5 页须经 `pdf_batches.py` 分批合并）；`--scope`／`--preserve`／`--include-handwriting`、`--image-mode`、`--image-fallback`（仅选项 D 时传 `original`）和 `--word-confirmed` 必须如实来自当前聊天中的用户选择。无插图任务时可省略 `--image-mode`。
 
-   长任务控制上下文：每批 `commit` 后只看 `status` 输出，不重开已提交批次；重绘时每张图的理解与绘图写入单独 `figure_file`（见 [图片重绘](references/figure-redraw.md)），优先使用 `figure_components.py` 组件库（含化学实验器材与 `glass_tube` 双线导管原语），进流水线前可用 `figure_components.py preflight` 批量预检（Word 加 `--print-target word`）、`clean-image` 清底或规范化生成图；会话恢复或不确定进度时先运行 `pipeline.py resume <工作目录>`（一次列出流水线、PDF 批次和同类题台账），按 `next_action`／`handoff_summary` 继续。Word 首次验收看全部页，修订后只加载台账列出的整页 PNG。常规度量留在 `<run_id>-work/metrics.json`。仅在需要性能诊断或真卷验收时加载[逐图统计](references/exam-metrics.md)，默认不开启。
+   长任务控制上下文：每批 `commit` 后只看 `status` 输出，不重开已提交批次；重绘时每张图的理解与绘图写入单独 `figure_file`（见 [图片重绘](references/figure-redraw.md)），优先使用 `figure_components.py` 组件库（含化学实验器材与 `glass_tube` 双线导管原语），进流水线前可用 `figure_components.py preflight` 批量预检（Word 加 `--print-target word`）、`clean-image` 清底或规范化生成图；会话恢复或不确定进度时先运行 `pipeline.py resume <工作目录>`（一次列出流水线、PDF 批次、宿主生图请求和同类题台账），按 `next_action`／`handoff_summary` 继续。Word 首次验收看全部页，修订后只加载台账列出的整页 PNG。常规度量留在 `<run_id>-work/metrics.json`。仅在需要性能诊断或真卷验收时加载[逐图统计](references/exam-metrics.md)，默认不开启。
 
 5. 逐区域对照原图复核：检查过滤是否误删正文、条件、图内标记或印刷答案，以及漏字、顺序、印刷/手写混淆、公式与化学规范、表格合并和空白。文件模式先看筛选报告和导出复核记录，核对每处 `〔〕` 都在补写清单中有对应条目，无法推断处保留 `XXX`。
 6. 图片按开始前确定的 `image_mode` 依 [图片重绘](references/figure-redraw.md) 执行；仅当预扫描未发现、正式处理中才发现有效插图时，输出文字后补问一次相同的四选项（已授权则不问）；预扫描发现但正式处理确认均无效时不再询问。每图最多两次生成，失败不得影响已完成文字与独立的格式选择。

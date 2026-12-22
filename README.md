@@ -11,7 +11,9 @@
 
 插件包含两个技能：`image-print-extractor`（原题提取）和 `similar-question-generator`（同类题生成）。两者共用同一组脚本。
 
-## 1.7.1 候选版本
+## 1.7.2 候选版本
+
+[断点恢复与生图请求登记](docs/Scan-assistant-P23.md)让中断的任务从单图、子图或已导出的 Word 接着做，并避免重复发送可能收费的生图请求。中断后说“继续刚才的任务”即可，也可运行 `pipeline.py resume <任务目录>` 查看进度。
 
 [图片分层绘制与局部返修](docs/Scan-assistant-P22.md)支持按宿主能力安排生图、复用已核验底图移动标注，并检查受力箭头和导管深度。默认 auto，SVG 可选。
 
@@ -54,7 +56,7 @@ Claude 端无需 `$` 调用写法，直接说“提取这张图片的印刷内�
 
 ### 使用
 
-预扫有图且未指定处理方式时，优先展示 D 按题意重绘并在失败或遇到照片时保留原图、A 按题意重绘并在失败处留占位、C 保留原图、B 省略插图。已确定的项不重复询问。可直接回复“Word，按题意自行生成图片”或“Word，按原图忠实重绘，失败时保留原图”。默认重绘策略为 semantic，明确保真用 faithful。参见[开发说明](docs/figure-confirmation.md)。
+预扫有图且未指定处理方式时，优先展示 D 按题意重绘并在失败或遇到复杂照片时保留原图、A 按题意重绘并在失败处留占位、C 保留原图、B 省略插图。已确定的项不重复询问。可直接回复“Word，按题意自行生成图片”或“Word，按原图忠实重绘，失败时保留原图”。默认重绘策略为 semantic，明确保真用 faithful。参见[开发说明](docs/figure-confirmation.md)。
 
 Codex 中上传图片后输入：
 
@@ -74,7 +76,7 @@ Codex 中上传图片后输入：
 
 ## 更新
 
-Codex：已从此 GitHub 来源安装的用户先运行 `codex plugin marketplace upgrade scan-assistant` 刷新来源，再在插件目录更新或重新安装“图片印刷体提取”，并开启新任务。当前候选版本为 `1.7.1`，见[更新记录](CHANGELOG.md)。
+Codex：已从此 GitHub 来源安装的用户先运行 `codex plugin marketplace upgrade scan-assistant` 刷新来源，再在插件目录更新或重新安装“图片印刷体提取”，并开启新任务。当前候选版本为 `1.7.2`，见[更新记录](CHANGELOG.md)。
 
 Claude：添加市场时开启“自动同步”即可随仓库更新；Claude Code 用户运行 `claude plugin marketplace update scan-assistant` 后重新安装或更新插件。
 
