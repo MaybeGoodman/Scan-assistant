@@ -2781,13 +2781,14 @@ def preview(scene_path, output_dir, *, understanding_path=None, font_path=None, 
     return out
 
 
-def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto', print_target='standalone'):
+def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto', print_target='standalone',
+              redraw_strategy='semantic'):
     """Run actual item generation in scratch without changing the task's retry budget."""
     from tempfile import TemporaryDirectory
     import shutil
     from pipeline import inline_figure_files
     from figure_workflow import (_generate_one_item, _print_width_mm, figures, resolve_format,
-                                 eligible, skipped_photo, render_fingerprint)
+                                 eligible, skipped_photo, render_fingerprint, drawing_plan)
     cand_path = Path(candidates_path).resolve()
     base = cand_path.parent
     data = json.loads(cand_path.read_text(encoding='utf-8'))
@@ -2804,6 +2805,8 @@ def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto
     from figure_recipes import materialize
     figs = figures(materialize(data, isolate=True))
     fmt = resolve_format(figs, image_format)
+    routes = drawing_plan(figs, redraw_strategy, fmt,
+                          data['figure_task'].get('host_image', 'unknown'))
     environment = render_fingerprint(font_path, False, image_format=fmt)
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2818,7 +2821,9 @@ def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto
                 label = f'{fid}:{sid}' if sid else fid
                 row = {'id': label, 'figure_type': item['figure_type'], 'ok': True, 'errors': [], 'warnings': []}
                 results.append(row)
-                if item.get('redrawable') is False or item.get('critical_uncertainty') is True:
+                row['route'] = routes[label]
+                if (routes[fid]['reason'] == 'fallback' or item.get('redrawable') is False
+                        or item.get('critical_uncertainty') is True):
                     row['status'] = 'fallback_declared'
                     continue
                 record = {'attempts': []}
@@ -2827,7 +2832,7 @@ def preflight(candidates_path, output_dir, *, font_path=None, image_format='auto
                                        font_path, fig['source_path'],
                                        image_format=resolve_format([fig]) if image_format == 'auto' and not sid else fmt,
                                        enforce_key_facts=True, print_width_mm=_print_width_mm(fig, sid, print_target),
-                                       environment=environment, preflight=True)
+                                       environment=environment, preflight=True, route=routes[label])
                     if record['state'] == 'skipped_photo':
                         row['status'] = 'fallback_declared'
                         continue
@@ -2868,6 +2873,7 @@ def main():
     p.add_argument('--output-dir', required=True)
     p.add_argument('--font')
     p.add_argument('--image-format', choices=('auto', 'svg', 'png', 'both'), default='auto')
+    p.add_argument('--redraw-strategy', choices=('faithful', 'semantic'), default='semantic')
     p.add_argument('--print-target', choices=('standalone', 'word'), default='standalone')
     p = sub.add_parser('clean-image', help='Remove paper gray background / bleed-through or normalize generated line art')
     p.add_argument('source')
@@ -2881,7 +2887,8 @@ def main():
             result = {name: {'params': sorted(params), 'orientations': sorted(turns)}
                       for name, (_, params, turns) in COMPONENTS.items()}
         elif args.command == 'preflight':
-            result = preflight(args.candidates, args.output_dir, font_path=args.font, image_format=args.image_format, print_target=args.print_target)
+            result = preflight(args.candidates, args.output_dir, font_path=args.font, image_format=args.image_format, print_target=args.print_target,
+                               redraw_strategy=args.redraw_strategy)
         elif args.command == 'clean-image':
             from figure_drawing import check_black_white, clean_scan_image
             result = clean_scan_image(args.source, args.output, mode=args.mode, overwrite=args.overwrite)

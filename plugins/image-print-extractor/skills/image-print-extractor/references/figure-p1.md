@@ -68,11 +68,11 @@
 
 ## 4. 运行与诊断
 
-在插件 scripts 目录执行。doctor.py 仅使用标准库，不安装依赖。宿主状态由调用侧声明；Office 注册信息不能证明 Word 渲染成功。
+在插件 scripts 目录执行。doctor.py 默认仅使用标准库，不安装依赖。提供 --host-sample 后加载本地图片检查模块。仅声明可用不能证明附件可回读。Office 注册信息不能证明 Word 渲染成功。
 
 ```sh
 python doctor.py --workflow text
-python doctor.py --workflow docx --pdf --host-image available
+python doctor.py --workflow docx --pdf --host-sample returned.png
 python confirmation.py parse --ask image --confirmed-word yes --response "Word，按题意重绘，不必保持原图比例"
 python figure_components.py preflight source.json --print-target word --output-dir preview
 ```

@@ -37,14 +37,18 @@ PROFILE_FOCUS = {
 
 def allows_generative(item):
     kind = item.get('figure_type')
-    if kind == 'illustration':
-        return True
-    if item.get('allow_generative') is not True:
-        return False
     facts = item.get('understanding') or {}
-    if any(facts.get(k) for k in ('data_space', 'terminal_connections', 'state_checks', 'geometry', 'curves')):
+    if kind != 'illustration' and item.get('allow_generative') is not True:
         return False
-    return kind in {'photo', 'apparatus', 'motion', 'structure', 'biology'}
+    if ('tube_depths' in facts or any(facts.get(k) for k in (
+            'data_space', 'terminal_connections', 'state_checks', 'geometry', 'curves'))):
+        return False
+    if kind == 'force':
+        layer = facts.get('overlay_facts')
+        return bool(isinstance(layer, dict) and layer.get('arrows')
+                    and all(not facts.get(k) or facts[k] == layer.get(k)
+                            for k in ('arrows', 'labels', 'connections')))
+    return kind in {'illustration', 'photo', 'apparatus', 'motion', 'structure', 'biology'}
 
 
 def resolve_format(figures, requested='auto'):
@@ -59,7 +63,9 @@ def resolve_format(figures, requested='auto'):
     return ('png' if all(host) else 'both') if any(host) else 'svg'
 
 
-def drawing_profile(item, strategy, image_format):
+def drawing_profile(item, strategy, image_format, host_image='unknown'):
+    if host_image not in ('available', 'unavailable', 'unknown'):
+        raise ValueError('Invalid figure_task.host_image')
     kind = item['figure_type']
     method = 'scene'
     if item.get('critical_uncertainty') or item.get('redrawable') is False:
@@ -74,8 +80,43 @@ def drawing_profile(item, strategy, image_format):
         method = 'component_scene'
     elif kind not in PROFILE_FOCUS:
         method = 'review'
-    return {'strategy': strategy, 'method': method,
-            'preferred': 'host_image_generation' if method == 'scene_or_generated_png' else method,
+    drawing = item.get('drawing') or {}
+    facts = item.get('understanding') or {}
+    layered = bool(facts.get('overlay_facts')) or 'overlay' in drawing
+    preferred, reason = method, 'exact_facts'
+    alternatives = []
+    if method in ('fallback', 'review', 'group'):
+        reason = method
+    elif drawing.get('tool_unavailable'):
+        preferred, reason = 'fallback', 'host_unavailable'
+    elif any(field in drawing for field in ('scene', 'recipe', 'recipe_error')):
+        preferred, reason = ('component_scene' if method == 'component_scene' else 'scene'), 'provided_scene'
+    elif method == 'scene_or_generated_png':
+        if drawing.get('generated_png'):
+            preferred, reason = ('hybrid' if layered else 'generative'), 'verify_attachment'
+        elif host_image == 'unavailable':
+            preferred, reason = 'scene', 'host_unavailable'
+        else:
+            preferred = 'host_image_generation'
+            reason = 'host_available' if host_image == 'available' else 'check_capability'
+            alternatives.append('scene')
+    elif image_format == 'svg' and allows_generative(item):
+        reason = 'vector_requested'
+    if preferred not in ('fallback', 'review'):
+        alternatives.append('configured_fallback')
+    layers = ['source']
+    if method == 'group':
+        layers.extend(sub['subfigure_id'] for sub in item['subfigures'])
+    elif preferred in ('generative', 'hybrid', 'host_image_generation'):
+        layers.append('background')
+        if layered:
+            layers.extend(['registration', 'overlay'])
+    elif preferred in ('scene', 'component_scene'):
+        layers.append('scene')
+    if facts.get('blank_regions'):
+        layers.append('protected_blank')
+    return {'strategy': strategy, 'method': method, 'preferred': preferred,
+            'host_image': host_image, 'reason': reason, 'dependencies': layers, 'alternatives': alternatives,
             'focus': PROFILE_FOCUS.get(kind, '先确认图种和关键事实'),
             'layout': 'match_source' if strategy == 'faithful' else 'preserve_problem_facts'}
 

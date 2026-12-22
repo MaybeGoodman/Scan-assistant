@@ -63,13 +63,13 @@ PDF 需处理的页超过 5 页，或用户只要求部分页时，先按 [PDF �
 1. 查看原图，先按 [主体内容筛选](references/main-content.md) 分析结构、类别及关联，再按阅读顺序转录：单栏从上到下，双栏先左后右，跨栏标题先读；复杂版面保持局部连续。
 2. 按上述约束转录，保留段落、换行、题号、选项和列表关系。中文自然语言用全角标点；数学、坐标、英文、代码和技术符号不做全角替换。逗号按语义双向规范化（中文句中分隔两个独立完整表达式用中文“，”并拆成两个表达式，同一表达式内部用英文逗号，不加 `〔〕`、不进补写说明），详见 [表达式规则](references/formulas.md)。
 3. 遇到数学或化学表达式，按 [表达式规则](references/formulas.md) 恢复二维结构、区分行内与独立表达式：数学在非 Word 用 `$...$`／`$$...$$`，Word 转原生 OMML；化学按上节规范化。两类均不用图片代替，不求解、化简、配平或纠错，也不为题号、年份强加数学格式。
-4. 遇到表格或图形，按 [富内容输出](references/rich-output.md) 生成真实表格并记录图形区域和正文关联（图题、图注保留在原位置）。用户明确要求“仅重绘插图”时，只确认仍有实质歧义的范围，按 [图片重绘](references/figure-redraw.md) 执行（流水线传 `--format images`），不强制生成 Word 或重复询问是否重绘。重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画直接安排生图；复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数、受力和光路等采用可校验的结构化绘制。显式指定格式优先。
+4. 遇到表格或图形，按 [富内容输出](references/rich-output.md) 生成真实表格并记录图形区域和正文关联（图题、图注保留在原位置）。用户明确要求“仅重绘插图”时，只确认仍有实质歧义的范围，按 [图片重绘](references/figure-redraw.md) 执行（流水线传 `--format images`），不强制生成 Word 或重复询问是否重绘。重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画优先安排宿主生图。复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数和光路采用可校验的结构化绘制。受力图可用宿主生成无字主体，力箭头须按独立事实定位。显式指定格式优先。
 
    开始前按需用 `doctor.py --workflow docx --pdf` 诊断；仅提取文字选 text。用户重复已确认 Word 时可传 `confirmation.py parse --confirmed-word yes`。不为已明确的重绘方式、PNG 或 SVG 再次提问。
 
    遇到带刻度的实验图、分段图、柱状图或作答留白，按下方专项规则先记录原图数据和留白。电路按适用范围选 series、parallel 或 physical 简写，定量曲线用 axes 和 plots 并独立核对关键点，同题器材优先共享 scene_templates；复杂教学插图需要精确标注时，优先让宿主生成无字主体，再按锚点叠加程序图层，可限定箭头吸附范围和文字候选位置。涉及这些操作或分组复核时按需读取[模板、分层绘制与复核](references/figure-p1.md)。不要在单次任务中反复加载完整规范。
 
-   在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。逐项执行 `host_image_jobs`，查看原图并实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。
+   在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。按当前任务的实测能力填写 `figure_task.host_image`，默认 unknown。逐项检查 `host_image_jobs`，有 check_capability 时先确认能力。background_only 为真时只画无字主体。查看原图并在可用时实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。仅移动标注时用 `label_moves`，见[局部返修](references/figure-redraw.md)，不重发底图。
 
    文件导出（HTML／Word／纯图）优先使用流水线一次完成筛选、图片处理与导出：
 
