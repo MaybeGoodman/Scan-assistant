@@ -11,6 +11,34 @@ from exam_trace import ACTIONS
 from usage_metrics import _logs, summarize_host, summarize_local, UNAVAILABLE
 
 
+HOST_METHODS = {'generative', 'hybrid', 'host_image_generation'}
+SUCCESS_STATUSES = {'ok', 'completed', 'success'}
+
+
+def verified_first_pass(local_first, images, needs_host, unassigned_images):
+    """True / False / UNAVAILABLE; missing evidence is not zero retries."""
+    if not local_first:
+        return False
+    # Separate request IDs represent separate calls, even if misnumbered.
+    if (len(images) > 1 or any((r['attempt'] or 0) > 1 or r['status'] == 'failed'
+                              for r in images)):
+        return False
+    if not images:
+        return UNAVAILABLE if needs_host or unassigned_images else True
+    receipt = images[0]
+    if (unassigned_images or receipt['attempt'] != 1 or
+            receipt['status'] not in SUCCESS_STATUSES or receipt['failed']):
+        return UNAVAILABLE
+    return True
+
+
+def all_verified(values):
+    """A known failure wins; otherwise an unknown child makes the group unknown."""
+    if any(v is False for v in values):
+        return False
+    return UNAVAILABLE if any(v == UNAVAILABLE for v in values) else True
+
+
 def key(row):
     fid, sid = row['figure_id'], row.get('subfigure_id')
     return f'{fid}:{sid}' if sid else fid
@@ -93,6 +121,9 @@ def host_receipts(path, run_id, known):
             group['seconds'] = UNAVAILABLE
     totals['issues'] = problems
     totals['unassigned'] = sum(not c['figures'] for c in calls) if calls else UNAVAILABLE
+    unassigned_images = sum(c.get('stage') == 'host_image' and not c['figures'] for c in calls)
+    totals['unassigned_image_calls'] = (unassigned_images if unassigned_images or
+                                        (calls and all('stage' in c for c in calls)) else UNAVAILABLE)
     totals['slowest_requests'] = [
         dict(request=sha256(c['request_id'].encode()).hexdigest(), figures=sorted(c['figures']),
              stage=c.get('stage', 'model'), seconds=c['seconds'])
@@ -131,6 +162,11 @@ def summarize(trace, host_log=None, wall_seconds=None):
     children = {label for group in required.values() for label in group}
     labels = set(history) | set(timing) | set(plans) | set(expected) | children
     host, links = host_receipts(host_log, trace['run_id'], labels)
+    actual_children = defaultdict(set)
+    for label in history:
+        if ':' in label:
+            actual_children[label.split(':')[0]].add(label)
+    unassigned_images = host['unassigned_image_calls'] not in (0, UNAVAILABLE)
     rows = {}
     for label in sorted(labels):
         fid = label.split(':')[0]
@@ -150,36 +186,65 @@ def summarize(trace, host_log=None, wall_seconds=None):
         passed = (not problem and last.get('result') == 'validated' and not last.get('fallback')
                   and last.get('validation') in ('pass', 'minor_issue'))
         images = [r for r in links.get(label, []) if r['stage'] == 'host_image']
-        host_retries = sum((r['attempt'] or 1) > 1 for r in images)
-        first = (passed and not host_retries and not any(r['failed'] for r in images) and last.get('attempt') == 1 and not last.get('reused') and not retries[label]
-                 and not any(e.get('reason') for e in seen))
+        host_retries = (sum(r['attempt'] > 1 for r in images)
+                        if images and not unassigned_images and all(r['attempt'] is not None for r in images)
+                        else UNAVAILABLE)
+        local_first = bool(passed and last.get('attempt') == 1 and not last.get('reused')
+                           and not retries[label] and not any(e.get('reason') for e in seen))
+        # A composite's method describes its children, not another host call.
+        # Verify each required child individually; a parent receipt is not proof
+        # of an unlinked child's generation.
+        composite = bool(required.get(label) or actual_children.get(label))
+        needs_host = not composite and (plan.get('method') in HOST_METHODS or
+                                       any(e.get('method') in HOST_METHODS for e in seen))
+        # Receipts explicitly attributed to both parent and children must not
+        # make one legitimate request per child look like a parent retry.
+        child_requests = {r['request'] for child in actual_children.get(label, ())
+                          for r in links.get(child, ()) if r['stage'] == 'host_image'}
+        first_images = [r for r in images if r['request'] not in child_requests]
+        first = verified_first_pass(local_first, first_images, needs_host, unassigned_images)
         rows[label] = dict(id=label, question=item.get('question'), page=last.get('page',item.get('page')),
                            kind=last.get('kind',item.get('kind')), expected=item.get('expected'),
                            preview_hit=bool(last.get('preview_hit')),
                            planned=plan.get('method'), actual=last.get('method'), result=problem or last.get('result'),
                            local_seconds=round(timing[label],6) if label in timing else UNAVAILABLE,
-                           host_retries=host_retries if images and all(r['attempt'] for r in images) else UNAVAILABLE,
+                           host_retries=host_retries,
                            retries=retries[label], fallback=bool(last.get('fallback')), reused=bool(last.get('reused')),
-                           passed=bool(passed), first_pass=bool(first), requests=links.get(label, []))
-    actual_children = defaultdict(set)
-    for label in history:
-        if ':' in label:
-            actual_children[label.split(':')[0]].add(label)
+                           passed=bool(passed), local_first_pass=local_first, first_pass=first,
+                           requests=links.get(label, []))
     for fid, group in required.items():
         same = actual_children[fid] == set(group)
         if actual_children[fid] - set(group):
             failures.append(dict(id=fid, reason='association', action=ACTIONS['association']))
-        for metric in ('passed','first_pass'):
+        for metric in ('passed', 'local_first_pass'):
             rows[fid][metric] &= same and all(rows[label][metric] for label in group)
+        rows[fid]['first_pass'] = (all_verified([rows[fid]['first_pass'],
+                                               *(rows[label]['first_pass'] for label in group)])
+                                   if same else False)
+        rows[fid]['fallback'] |= any(rows[label]['fallback'] for label in group)
+    # Observations-only reports lack a frozen denominator, but any observed
+    # children's unknown/failed status must still propagate to the parent.
+    for fid, group in actual_children.items():
+        if fid in required or fid not in rows or not group:
+            continue
+        for metric in ('passed', 'local_first_pass'):
+            rows[fid][metric] &= all(rows[label][metric] for label in group)
+        rows[fid]['first_pass'] = all_verified([rows[fid]['first_pass'],
+                                               *(rows[label]['first_pass'] for label in group)])
         rows[fid]['fallback'] |= any(rows[label]['fallback'] for label in group)
     for issue in failures:
         issue.update(page=rows[issue['id']]['page'], question=rows[issue['id']]['question'])
 
     def stats(keys):
         keys = list(keys)
-        first = sum(rows[k]['first_pass'] for k in keys)
-        return dict(expected=len(keys), first_pass=first,
-                    first_pass_rate=round(first/len(keys),4) if keys else UNAVAILABLE,
+        local_first = sum(rows[k]['local_first_pass'] for k in keys)
+        first = sum(rows[k]['first_pass'] is True for k in keys)
+        unknown = sum(rows[k]['first_pass'] == UNAVAILABLE for k in keys)
+        return dict(expected=len(keys), local_first_pass=local_first,
+                    local_first_pass_rate=round(local_first/len(keys), 4) if keys else UNAVAILABLE,
+                    first_pass=first, first_pass_unknown=unknown,
+                    first_pass_rate=round(first/len(keys), 4) if keys and not unknown else UNAVAILABLE,
+                    first_pass_lower_bound=round(first/len(keys), 4) if keys else UNAVAILABLE,
                     local_seconds=round(sum(timing[k] for k in keys), 6) if any(k in timing for k in keys) else UNAVAILABLE,
                     retries=sum(retries[k] for k in keys),
                     passed=sum(rows[k]['passed'] for k in keys),
