@@ -39,3 +39,10 @@ python exam_report.py /work/exam-work --host-log /work/receipts.jsonl --wall-sec
 - 请求按时间顺序提供，同一 request_id 的累计回执更新已有字段。另一次实发请求须另用编号。stage 可为 read、model、host_image、review。human_wait、image_wait 是独立等待区间，各用唯一编号，不算调用。关联图用 figures，留空表示未分配。确有金额才填 cost 和 currency（USD、CNY、JPY、EUR）。
 - 超时或结果未知先查原请求。失败回执可用 reason 标注 source_unclear、host_unavailable、request_unknown、attachment_missing、data_conflict、collision、blank_ink、review_rejected、export_error。报告给出建议，不能替代原图复核。
 - figure-events.json 保存在任务工作目录。用图号关联计划、候选、合成和台账变化。报告仅展示请求编号摘要。局部修订看 parent_run_id 与 reused。统计异常时先查日志完整性，不要为补日志重新生图。旧任务仅展示已有 metrics.json，旧宿主日志沿用 usage_metrics.py。
+
+## 首次通过率口径（修正）
+
+- `local_first_pass`：本地首次候选通过（含 minor_issue），无本地返修、失败、复用、漏项或原图回退。独立于宿主调用。汇总的 `local_first_pass_rate` 以冻结清单中全部应重绘项为分母。
+- `first_pass`：在本地首次通过基础上核验宿主生图请求。结构化图不要求生图回执；有生图计划、实际生图或混合绘制（含旧记录）的单图/子图须有明确关联、唯一请求编号、attempt=1 及成功终态的回执。同一请求超时后补报成功仍只算一次。已知重复请求、第二次尝试、明确失败或本地未首次通过为 false；缺失关联、次数、终态或存在未分配生图调用且无确证失败时为 UNAVAILABLE。图组按各必需子图及本地合成判断，父级回执不能替代子图关联；父子共享同一请求不重复判定。
+- 汇总 `first_pass` 是已核实通过数量，`first_pass_unknown` 是证据不足数量；`first_pass_rate` 仅在没有未知项且分母非空时给出，否则为 UNAVAILABLE。`first_pass_lower_bound` 是已核实通过数量除全部应重绘项，仅为保守下限，不是实际通过率，不能用于宣称达成 90% 目标。已知失败仍保留在分母。
+- 旧事件及 JSONL 格式、CLI 参数不变。逐图 `first_pass` 从布尔值扩展为布尔值或 UNAVAILABLE，使用该字段的程序必须显式比较 true，不得按非空字符串转换为真。统计仅能核对提供的完整日志，不能证明未记录的宿主调用不存在；日志不完整时不可用于端到端验收。

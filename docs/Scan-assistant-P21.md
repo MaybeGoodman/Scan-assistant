@@ -5,7 +5,7 @@
 ## 如何读报告
 
 1. 先看 scope、status、command_errors。sample 只覆盖样本，full 依赖操作者逐页独立清点，observations_only 没有分母。进行中的任务可能尚有未提交复核的图。legacy 只能读旧统计。
-2. groups 按应重绘组计数，subfigures 另计子图。漏项仍占分母。首次通过要求首次候选获准（含 minor_issue），没有复用、已知失败、返修或原图回退，图组还要求子图集合一致、各子图及合成均通过。修订任务单列，不与初次任务相加。该指标衡量流程，不能代替学科正确率。
+2. groups 按应重绘组计数，subfigures 另计子图。漏项仍占分母。首次通过要求首次候选获准（含 minor_issue），没有复用、已知失败、返修或原图回退，图组还要求子图集合一致、各子图及合成均通过。修订任务单列，不与初次任务相加。该指标衡量流程，不能代替学科正确率。后续修正将本地首次通过率与核验宿主回执后的首次通过率分列；生图回执不完整时完整率显示 UNAVAILABLE，另列未知数及已核实下限。详见[报告口径](../plugins/image-print-extractor/skills/image-print-extractor/references/exam-metrics.md#首次通过率口径修正)。
 3. 按 by_kind 查看组层面的本地时间与返修。合成与子图计时分列。slowest_local 与 most_retried 按实际本地候选或合成事件排序。host.slowest_requests 按宿主请求耗时另列，共享请求只记一次。用 figures 追查具体图号、计划、实际方法和回执。outside_inventory 列出清单外记录。检查 failures 和 host.issues，错误文字匹配不到时使用 other，回查本地台账。
 4. wall_seconds 只接受外部实测值。command_seconds 为各次流水线命令用时，不含外部 PDF 准备或人工等待。local.stages 为命令内阶段，host.host_stages 和 host.wait_seconds 为有回执的宿主阶段和等待区间。各项可能重叠，禁止相加推算端到端时间。缺失数据用 UNAVAILABLE 表示。宿主日志须由调用方保证完整，报告无法发现完全未记录的请求。
 

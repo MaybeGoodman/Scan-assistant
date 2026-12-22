@@ -1,11 +1,14 @@
 """P2.1 run isolation, attribution and denominator regressions."""
 import json
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 
 from test_pipeline import document, fill, pipeline, read, write
 import test_v130_regression as fixtures
+import test_p1_figures as image_fixtures
 from _common import sha256
 import exam_report as report
 from exam_trace import inventory, classify
@@ -129,6 +132,121 @@ class ExamTests(unittest.TestCase):
         for bad in (dict(run_id='other'), dict(figures=['missing']), dict(seconds=-1), dict(stage='other')):
             with self.assertRaises(ValueError):
                 report.summarize(self.trace(), self.log(shared, dict(shared, **bad)))
+
+    def test_host_first_pass_missing_receipts(self):
+        # A real local hybrid pipeline with a simulated PNG return, not a live host call.
+        self.f = self.doc['figure_task']['figures'][0]
+        image_fixtures.FigureImprovements.hybrid(self)
+        pipeline.review_command(self.state, fill(self.start()))
+        trace = self.trace()
+        self.assertEqual(report.summarize(trace)['figures'][0]['actual'], 'hybrid')
+        for method in ('hybrid', 'generative'):
+            # Same local success, two possible host methods.
+            for command in trace['commands']:
+                for event in command['events']:
+                    if event['stage'] == 'outcome':
+                        event['method'] = method
+            shared = dict(request_id='r', stage='host_image', figures=['f1'])
+            for receipts in (None, (), (dict(shared, status='ok'),),
+                             (dict(shared, attempt=1),),
+                             (dict(shared, attempt=1, status='timeout'),),
+                             (dict(shared, attempt=1, status='unknown'),)):
+                with self.subTest(method=method, receipts=receipts):
+                    result = report.summarize(trace, self.log(*receipts) if receipts is not None else None)
+                    row, stats = result['figures'][0], result['groups']
+                    self.assertTrue(row['local_first_pass'])
+                    self.assertEqual(row['first_pass'], report.UNAVAILABLE)
+                    self.assertEqual(stats['local_first_pass_rate'], 1.0)
+                    self.assertEqual(stats['first_pass'], 0)
+                    self.assertEqual(stats['first_pass_unknown'], 1)
+                    self.assertEqual(stats['first_pass_rate'], report.UNAVAILABLE)
+                    self.assertEqual(stats['first_pass_lower_bound'], 0.0)
+                    self.assertEqual(stats['passed'], 1)
+            good = dict(shared, attempt=1, status='ok')
+            for receipts, expected in (
+                ((good,), True),
+                ((dict(good, status='timeout'), good), True),
+                ((good, dict(good, request_id='r2', attempt=2)), False),
+                ((good, dict(good, request_id='r2')), False),
+                ((dict(good, status='failed'),), False),
+                ((good, dict(good, request_id='r2', figures=[])), report.UNAVAILABLE),
+            ):
+                with self.subTest(method=method, receipts=receipts):
+                    result = report.summarize(trace, self.log(*receipts))
+                    self.assertEqual(result['figures'][0]['first_pass'], expected)
+                    self.assertEqual(result['groups']['local_first_pass_rate'], 1.0)
+                    self.assertEqual(result['groups']['first_pass_rate'],
+                                     report.UNAVAILABLE if expected == report.UNAVAILABLE else float(expected))
+        # Real report CLI reads existing trace without requiring any host log.
+        cli = subprocess.check_output([sys.executable, str(Path(report.__file__)), str(self.work)],
+                                      text=True, encoding='utf-8')
+        self.assertEqual(json.loads(cli)['groups']['first_pass_rate'], report.UNAVAILABLE)
+
+    def test_host_first_pass_mixed_group(self):
+        self.doc = fixtures.FigureReviewTests.group(self)
+        self.item['subfigures'] = ['first', 'second', 'third']
+        state = self.start()
+        for _ in range(2):
+            if state['status'] == 'awaiting_review':
+                state = pipeline.review_command(self.state, fill(state))
+        trace = self.trace()
+        # Simulate two host-rendered children and one structured child.
+        for command in trace['commands']:
+            for e in command['events']:
+                if e['stage'] == 'outcome':
+                    if e['subfigure_id'] is None:
+                        e['method'] = 'hybrid'
+                    elif e['subfigure_id'] in ('first', 'second'):
+                        e['method'] = 'generative'
+        receipt = dict(request_id='r', stage='host_image', attempt=1, status='ok')
+        result = report.summarize(trace, self.log(dict(receipt, figures=['f1:first'])))
+        self.assertEqual(result['groups']['first_pass_rate'], report.UNAVAILABLE)
+        self.assertEqual(result['groups']['local_first_pass_rate'], 1.0)
+        self.assertEqual(result['subfigures']['first_pass_unknown'], 1)
+        self.assertEqual(result['subfigures']['first_pass'], 2)
+        self.assertEqual(result['subfigures']['first_pass_lower_bound'], .6667)
+        self.assertEqual(result['by_kind']['force']['first_pass_rate'], report.UNAVAILABLE)
+        parent_only = report.summarize(trace, self.log(dict(receipt, figures=['f1'])))
+        self.assertEqual(parent_only['groups']['first_pass_unknown'], 1)
+        self.assertEqual(parent_only['subfigures']['first_pass_unknown'], 2)
+        both = dict(receipt, figures=['f1:first', 'f1:second'])
+        result = report.summarize(trace, self.log(both))
+        self.assertEqual(result['host']['image_calls'], 1)
+        self.assertEqual(result['groups']['first_pass_rate'], 1.0)
+        self.assertEqual(result['subfigures']['first_pass_rate'], 1.0)
+        # One separate successful request per child is not a parent retry,
+        # even if both are also attributed to the parent.
+        result = report.summarize(trace, self.log(dict(receipt, figures=['f1','f1:first']),
+                                                  dict(receipt, request_id='r2', figures=['f1','f1:second'])))
+        self.assertEqual(result['groups']['first_pass_rate'], 1.0)
+        self.assertEqual(result['host']['image_calls'], 2)
+        # Known loss overrides the unresolved other child.
+        result = report.summarize(trace, self.log(dict(receipt, figures=['f1:first'], attempt=2)))
+        self.assertEqual(result['groups']['first_pass_rate'], 0.0)
+        self.assertEqual(result['groups']['first_pass_unknown'], 0)
+        self.assertEqual(result['subfigures']['first_pass_unknown'], 1)
+        trace['inventory'] = None
+        observed = report.summarize(trace)
+        self.assertEqual(observed['groups'], report.UNAVAILABLE)
+        parent = next(f for f in observed['figures'] if f['id'] == 'f1')
+        self.assertEqual(parent['first_pass'], report.UNAVAILABLE)
+
+    def test_first_pass_mixed_denominator(self):
+        self.doc = document(self.root, count=2)
+        self.manifest['items'].append(dict(self.item, figure_id='f2', parent_block_id='q2', question='2'))
+        pipeline.review_command(self.state, fill(self.start()))
+        trace = self.trace()
+        for command in trace['commands']:
+            for e in command['events']:
+                if e['stage'] == 'outcome' and e['figure_id'] == 'f2':
+                    e['method'] = 'generative'
+        stats = report.summarize(trace)['groups']
+        self.assertEqual(stats['expected'], 2)
+        self.assertEqual(stats['local_first_pass_rate'], 1.0)
+        self.assertEqual(stats['first_pass'], 1)
+        self.assertEqual(stats['first_pass_unknown'], 1)
+        self.assertEqual(stats['first_pass_rate'], report.UNAVAILABLE)
+        self.assertEqual(stats['first_pass_lower_bound'], .5)
 
     def test_repair_isolated(self):
         self.doc = document(self.root, count=2)
