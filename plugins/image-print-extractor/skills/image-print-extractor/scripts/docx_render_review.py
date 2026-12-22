@@ -163,7 +163,7 @@ def _font_fingerprint():
 
 
 def _page_signature(pdf, index, page):
-    """Hash a self-contained PDFium page including referenced resources, omitting only random trailer IDs."""
+    """Hash a self-contained PDFium page and its resources, without the export time and random trailer IDs."""
     from io import BytesIO
     import pypdfium2 as pdfium
     try:
@@ -175,6 +175,8 @@ def _page_signature(pdf, index, page):
         if not sep:
             return None
         trailer = re.sub(rb'/ID\s*\[\s*<[A-Fa-f0-9]+>\s*<[A-Fa-f0-9]+>\s*\]', b'', trailer)
+        # PDFium stamps the temporary document with the current second; that is not page content.
+        body = re.sub(rb'/CreationDate\s*\(D:[^)]*\)', b'', body)
         geometry = repr((page.get_size(), page.get_bbox(), page.get_rotation())).encode()
         return digest(body + sep + trailer + geometry).hexdigest()
     except (AttributeError, ValueError, RuntimeError, OSError, TypeError):

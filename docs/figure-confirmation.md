@@ -16,7 +16,7 @@
 
 | 展示顺序 | 固定编号 | 显示内容 | image_mode | image_fallback |
 |---|---|---|---|---|
-| 1 | D | 按题意重绘，失败或照片保留原图（推荐） | redraw | original |
+| 1 | D | 按题意重绘，失败或复杂照片保留原图（推荐） | redraw | original |
 | 2 | A | 按题意重绘，失败处留占位 | redraw | placeholder |
 | 3 | C | 保留原图 | preserve | 不适用 |
 | 4 | B | 省略插图 | ignore | 不适用 |

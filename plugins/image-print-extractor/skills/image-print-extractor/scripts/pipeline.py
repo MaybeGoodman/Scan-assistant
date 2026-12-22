@@ -801,6 +801,8 @@ def _run(run, state, candidates):
     write_new(text_output, text_document(document))
     state['files']['text_reviewed'] = rel(run.base, text_output)
     state['uncertain_figures'] = decision.get('uncertain_figures', [])
+    if decision.get('undecided_photos'):
+        state['undecided_photos'] = decision['undecided_photos']
     ledger = generate(document, run.base, run.images(), mode=options['image_mode'], font_path=options['font'],
                       redraw_strategy=strategy,
                       image_fallback=options.get('image_fallback'),
@@ -1359,7 +1361,7 @@ def summary(state):
     keys = ('status', 'delivery', 'open_review_items', 'output_mode', 'run_id', 'parent_run_id', 'task_version',
             'repaired_targets', 'visual_review', 'composite_retries', 'next_action', 'output', 'view_files', 'needs_retry', 'render_errors', 'missing_reviews',
             'reused_figures', 'redrawn_figures', 'failed_figures', 'skipped_photos', 'fallback_figures', 'fallback_errors',
-            'figures_removed_by_selection', 'uncertain_figures', 'selection_needs_review', 'error')
+            'figures_removed_by_selection', 'uncertain_figures', 'undecided_photos', 'selection_needs_review', 'error')
     result = {k: state[k] for k in keys if k in state}
     result['state'] = str(Path(state['base']) / f'{state["run_id"]}-work' / f'{state["run_id"]}.state.json')
     return result

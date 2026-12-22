@@ -172,6 +172,20 @@ def skipped_photo(figure):
             and figure.get('simple_schematic') is not True and figure.get('allow_generative') is not True)
 
 
+def undecided_photos(figures_):
+    """Teaching photos the host has not judged yet: neither a simple schematic nor explicitly a complex photo."""
+    return [f'{f["figure_id"]}:{item["subfigure_id"]}' if item.get('subfigure_id') else f['figure_id']
+            for f in figures_ if f['relation'] in {'main', 'supporting'}
+            for item in f.get('subfigures') or [f]
+            if item['figure_type'] == 'photo' and item.get('allow_generative') is not True
+            and type(item.get('simple_schematic')) is not bool]
+
+
+def _clean_mode(figure):
+    items = figure.get('subfigures') or [figure]
+    return 'photo' if any(item['figure_type'] == 'photo' for item in items) else 'fallback'
+
+
 def fallback_choice(mode, fallback):
     if fallback is None:
         return 'placeholder'
@@ -300,6 +314,10 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None, image_form
                 f"{item['figure_id']}: 设置了 figure_group_id={item['figure_group_id']!r} 但未拆分为 subfigures，"
                 "建议按子图分区处理以免单一复杂子图拖垮整组"
             )
+    undecided = undecided_photos(candidates) if choice == 'redraw' else []
+    if undecided:
+        warnings.append(f"{undecided}: 照片尚未判断。结构简单时设 simple_schematic:true 并绘制，"
+                        "复杂照片设 simple_schematic:false；不判断则按已选方式保留原图或占位")
     result = {'task_id':document['figure_task']['task_id'],'status':'ready' if valid or choice=='preserve' else 'no_figures',
               'redraw_strategy':strategy, 'drawing_plan':profiles, 'image_format':image_format,
               'image_fallback':reply.get('image_fallback'),
@@ -322,6 +340,8 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None, image_form
                              'strategy': strategy, 'verify': profile['focus'],
                              'facts': item.get('understanding', {}), 'result_field': 'drawing.generated_png'})
         result['host_image_jobs'] = jobs
+    if undecided:
+        result['undecided_photos'] = undecided
     if warnings:
         result['warnings'] = warnings
     return result
@@ -972,7 +992,7 @@ def _compose_group_if_ready(figure, record, base, output_dir, fallback, disallow
                     fb_meta = {'subfigure_id': sid, 'mode': 'original', 'reason': reason, 'source_sha256': cur_hash}
                     if clean_fallback:
                         clean_path = output_dir / f'fallback-clean-{fid}-{sid}-c{comp_attempt}.png'
-                        cleaned = drawing_engine.clean_scan_image(src_path, clean_path, mode='fallback', overwrite=True)
+                        cleaned = drawing_engine.clean_scan_image(src_path, clean_path, mode=_clean_mode(sdef), overwrite=True)
                         fb_png = clean_path
                         fb_meta.update(cleaned=True, cleaned_sha256=cleaned['sha256'])
                     tiles.append({'subfigure_id': sid, 'png_path': fb_png,
@@ -1678,7 +1698,7 @@ def complete(ledger, reviews, base, *, font_path=None):
                         clean_rel = Path(ledger.get('output_dir', '.')) / f'fallback-clean-{record["figure_id"]}.png'
                         clean_abs = base / clean_rel
                         cleaned = drawing_engine.clean_scan_image(image_source(base, fdef['source_path']), clean_abs,
-                                                                  mode='fallback', overwrite=True)
+                                                                  mode=_clean_mode(fdef), overwrite=True)
                         block['path'] = clean_rel.as_posix()
                         fb_meta.update(cleaned=True, cleaned_sha256=cleaned['sha256'])
                     elif record.get('output_path'):

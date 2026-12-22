@@ -830,6 +830,54 @@ class LeftoverTests(Case):
         self.assertEqual(sha256(self.root / block['path']), block['fallback']['cleaned_sha256'])
         self.assertNotEqual(block['fallback']['cleaned_sha256'], block['fallback']['source_sha256'])
 
+    def test_photo_cleaning_keeps_gray_tones(self):
+        """Found on the real papers: threshold cleaning turned a halftone photo into black and white noise."""
+        from figure_drawing import clean_scan_image
+        gradient = Image.new('RGB', (400, 300))
+        gradient.putdata([(60 + x // 4, 66 + x // 4, 78 + x // 4) for _ in range(300) for x in range(400)])
+        gradient.save(self.source)
+        self.f.update(figure_type='photo', simple_schematic=False)
+        state = self.run_exam(fmt='html', image_fallback='original', clean_fallback=True)
+        self.assertEqual((state['status'], state['fallback_figures']), ('completed', ['f1']))
+        self.assertNotIn('undecided_photos', state)
+        block = next(b for b in read(self.root / 'exam.figures-reviewed.json')['blocks'] if b.get('type') == 'image')
+
+        def tones(path):
+            with Image.open(path) as image:
+                histogram = image.convert('L').histogram()
+                self.assertTrue(all(r == g == b for _, (r, g, b) in image.convert('RGB').getcolors(1 << 20)))
+            return sum(count > 0 for count in histogram[40:216])
+        self.assertGreater(tones(self.root / block['path']), 50)
+        clean_scan_image(self.source, self.root / 'text.png', mode='fallback')
+        self.assertLess(tones(self.root / 'text.png'), 50)
+
+    def test_photos_must_be_judged(self):
+        self.f['figure_type'] = 'photo'
+        self.assertEqual(flow.plan(self.doc, mode='redraw')['undecided_photos'], ['f1'])
+        self.assertNotIn('undecided_photos', flow.plan(self.doc, mode='preserve'))
+        self.assertEqual(self.run_exam('open', name='open')['undecided_photos'], ['f1'])
+        self.f['simple_schematic'] = True
+        self.assertNotIn('undecided_photos', flow.plan(self.doc, mode='redraw'))
+        self.assertEqual(self.run_exam()['status'], 'awaiting_review')
+
+    def test_option_d_wording(self):
+        import confirmation
+        for answer in ('D', '按题意重绘，失败或复杂照片保留原图', '按题意重绘，失败或照片保留原图'):
+            parsed = confirmation.parse(answer, ask=('image',))
+            self.assertEqual((parsed['image_mode'], parsed['image_fallback']), ('redraw', 'original'), answer)
+
+    def test_page_signature_ignores_the_clock(self):
+        """1.7.1 hashed the export second, so unchanged pages were rasterized again on every real run."""
+        import time
+        import pypdfium2 as pdfium
+        make_pdf(self.root / 'two.pdf', 2)
+        with pdfium.PdfDocument(str(self.root / 'two.pdf')) as pdf:
+            first = pages._page_signature(pdf, 0, pdf[0])
+            other = pages._page_signature(pdf, 1, pdf[1])
+            time.sleep(1.1)
+            self.assertEqual(pages._page_signature(pdf, 0, pdf[0]), first)
+        self.assertNotEqual(first, other)
+
     def test_missing_formula_module_is_reported(self):
         """Found on the real papers: LibreOffice without Math leaves formulas blank and said nothing."""
         program = self.root / 'program'
