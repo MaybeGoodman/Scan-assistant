@@ -183,15 +183,75 @@ def preservable(figure):
     return figure['figure_type'] not in {'table','formula'}
 
 
-def drawing_plan(candidates, strategy, image_format):
+def overlay_patch(ledger, target, layer, base, *, moves=False):
+    """Re-bind a replacement precision layer only to the previously verified background."""
+    fid, _, sid = target.partition(':')
+    def locate(items, field, key):
+        for item in items:
+            if item[field] == key:
+                return item
+        raise ValueError('Unknown overlay target')
+    definition = locate(figures(ledger['document']), 'figure_id', fid)
+    record = locate(ledger['records'], 'figure_id', fid)
+    if sid:
+        definition = locate(definition.get('subfigures', []), 'subfigure_id', sid)
+        record = locate(record.get('subfigures', []), 'subfigure_id', sid)
+    old = definition.get('drawing', {})
+    attempts = record.get('attempts', [])
+    digest = attempts[-1].get('background_sha256') if attempts else None
+    if not digest or 'overlay' not in old or 'generated_png' not in old:
+        raise ValueError('Overlay repair requires a previous hybrid candidate')
+    if moves:
+        positions = layer
+        layer = deepcopy(old['overlay'])
+        labels = {e['id']: e for e in layer['scene']['elements'] if e['kind'] == 'label'}
+        if not positions or not positions.keys() <= labels.keys():
+            raise ValueError('label_moves requires existing overlay label IDs')
+        for key, at in positions.items():
+            if not isinstance(at, list) or len(at) != 2 or not all(
+                    type(n) in (int, float) and math.isfinite(n) for n in at):
+                raise ValueError('Expected a finite label position [x, y]')
+            labels[key]['at'] = at
+            layer.get('label_positions', {}).pop(key, None)
+    if (layer.get('background_sha256', digest) != digest
+            or sha256(image_source(base, old['generated_png'])) != digest):
+        raise ValueError('Overlay background changed; recheck registration')
+    return dict(old, overlay=dict(layer, background_sha256=digest))
+
+
+def check_retry_inputs(previous, document, base):
+    """Avoid spending a pipeline attempt on an identical deterministic render error."""
+    if not any(row.get('attempts') and row['attempts'][-1].get('validation_status') == 'render_error'
+               for group in previous['records'] for row in group.get('subfigures') or [group]):
+        return
+    proposed = {f['figure_id']: f for f in figures(materialize(deepcopy(document), isolate=True))}
+    for group in previous['records']:
+        fid = group['figure_id']
+        if fid not in proposed or group.get('composite_retry'):
+            continue
+        figure = proposed[fid]
+        items = {i.get('subfigure_id'): i for i in figure.get('subfigures') or [figure]}
+        for row in group.get('subfigures') or [group]:
+            item = items.get(row.get('subfigure_id'))
+            if not item or not row.get('attempts') or row.get('state') != 'needs_retry':
+                continue
+            last = row['attempts'][-1]
+            key = last.get('reuse_key')
+            if key and last.get('validation_status') == 'render_error':
+                current = _definition_key(item, figure, base, last['source_sha256'], key['renderer'])
+                if key == current:
+                    raise ValueError(f'{fid}: identical render error input, correct the drawing before retry')
+
+
+def drawing_plan(candidates, strategy, image_format, host_image='unknown'):
     profiles = {}
     for item in candidates:
         if not (eligible(item) or skipped_photo(item)):
             continue
         fid = item['figure_id']
-        profiles[fid] = drawing_profile(item, strategy, image_format)
+        profiles[fid] = drawing_profile(item, strategy, image_format, host_image)
         for sub in item.get('subfigures', []):
-            profiles[f"{fid}:{sub['subfigure_id']}"] = drawing_profile(sub, strategy, image_format)
+            profiles[f"{fid}:{sub['subfigure_id']}"] = drawing_profile(sub, strategy, image_format, host_image)
     return profiles
 
 
@@ -217,7 +277,8 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None, image_form
         return {'task_id':document['figure_task']['task_id'],'status':'awaiting_confirmation',
                 'image_mode':None,'prompt':prompt,'questions':menu,'figure_ids':valid}
     strategy = strategy_for(choice, redraw_strategy or reply.get('redraw_strategy'))
-    profiles = drawing_plan(candidates, strategy, image_format) if strategy else {}
+    host_image = document['figure_task'].get('host_image', 'unknown')
+    profiles = drawing_plan(candidates, strategy, image_format, host_image) if strategy else {}
     warnings = []
     for item in candidates:
         if eligible(item) and item.get('figure_group_id') and not item.get('subfigures'):
@@ -238,9 +299,12 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None, image_form
                 if item.get('subfigure_id'):
                     key += ':' + item['subfigure_id']
                 profile = profiles.get(key, {})
-                if profile.get('preferred') != 'host_image_generation' or item.get('drawing'):
+                if (profile.get('preferred') != 'host_image_generation'
+                        or profiles[figure['figure_id']]['preferred'] == 'fallback'):
                     continue
                 jobs.append({'id': key, 'source': item.get('source_path') or figure['source_path'],
+                             'check_capability': profile['host_image'] == 'unknown',
+                             'background_only': 'overlay' in profile['dependencies'],
                              'strategy': strategy, 'verify': profile['focus'],
                              'facts': item.get('understanding', {}), 'result_field': 'drawing.generated_png'})
         result['host_image_jobs'] = jobs
@@ -343,6 +407,9 @@ def _validate_key_facts(item, raw_scene, expanded_scene, *, enforce=False):
     understanding = item.get('understanding')
     if not isinstance(understanding, dict):
         return
+    if 'tube_depths' in understanding:
+        from figure_exam import verify_tube_depths
+        verify_tube_depths(expanded_scene, understanding['tube_depths'])
     if enforce:
         phys_elec = {'phys_battery', 'phys_knife_switch', 'phys_lamp_holder', 'phys_meter',
                      'phys_rheostat', 'phys_rotary_rheostat', 'phys_resistor'}
@@ -489,7 +556,7 @@ def _accepted_attempt(record, key='attempts'):
 
 
 @timed('candidate')
-def _generate_or_reuse(item, record, figure, base, output_dir, font_path, renderer, reuse=None, *,
+def _generate_or_reuse(item, record, figure, base, output_dir, font_path, renderer, reuse=None, *, route=None,
                        image_format='svg', preview_dir=None, enforce_key_facts=False, print_target='standalone'):
     sid = item.get('subfigure_id')
     width = item.get('target_width_mm') or _print_width_mm(figure, sid, print_target)
@@ -524,7 +591,7 @@ def _generate_or_reuse(item, record, figure, base, output_dir, font_path, render
     count = len(record['attempts'])
     _generate_one_item(item, record, figure['figure_id'], sid, base, output_dir, font_path, figure['source_path'],
                        image_format=image_format, preview_dir=preview_dir, enforce_key_facts=enforce_key_facts,
-                       print_width_mm=width, environment=environment)
+                       print_width_mm=width, environment=environment, route=route)
     if len(record['attempts']) > count:
         record['attempts'][-1]['reuse_key'] = _definition_key(item, figure, base, record['source_sha256'], renderer)
 
@@ -587,7 +654,7 @@ def _print_width_mm(figure, subfigure_id=None, print_target='standalone'):
 @stage("candidate")
 def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, parent_source_path, *,
                        image_format='svg', preview_dir=None, enforce_key_facts=False,
-                       print_width_mm=SINGLE_PRINT_WIDTH_MM, environment=None, preflight=False):
+                       print_width_mm=SINGLE_PRINT_WIDTH_MM, environment=None, preflight=False, route=None):
     """Generate one attempt for a single figure or a single subfigure partition."""
     image_format = normalize_image_format(image_format)
     source_rel = item.get('source_path') or parent_source_path
@@ -614,11 +681,13 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
     # Cross-host degradation: host explicitly reports image generation tool unavailable (V1.1 4.1)
     if 'recipe_error' in drawing:
         raise ValueError('Invalid recipe: ' + drawing['recipe_error'])
-    if drawing.get('tool_unavailable') is True:
+    if (drawing.get('tool_unavailable') is True
+            or (not drawing and (route or {}).get('reason') == 'host_unavailable')):
         raise ValueError('tool_unavailable: 当前宿主无可用图像生成工具，已按策略降级')
     if 'scene' in drawing and ('overlay' in drawing or 'generated_png' in drawing):
         raise ValueError('Use overlay with generated_png, not a competing scene')
-    structured = not allows_generative(item)
+    structured = (route['method'] != 'scene_or_generated_png' if route and image_format != 'svg'
+                  else not allows_generative(item))
     if structured and 'scene' not in drawing:
         raise ValueError('Technical diagrams require structured drawing')
     if image_format == 'svg' and 'scene' not in drawing:
@@ -686,18 +755,24 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
     else:
         if 'generated_png' not in drawing:
             raise ValueError('Non-technical figure requires scene, generated_png or tool_unavailable')
+        if (item['figure_type'] == 'force' or item['understanding'].get('overlay_facts')) and 'overlay' not in drawing:
+            raise ValueError('Missing required precision overlay')
         generated = image_source(base, drawing['generated_png'])
-        if generated.resolve() == source.resolve() or sha256(generated) == source_hash:
+        digest = sha256(generated)
+        if generated.resolve() == source.resolve() or digest == source_hash:
             raise ValueError('A crop or copy is not a generated illustration')
         check_black_white(generated)
+        if 'generated_sha256' in drawing and drawing['generated_sha256'] != digest:
+            raise ValueError('Host attachment digest mismatch')
         png.parent.mkdir(parents=True, exist_ok=True)
         if 'overlay' in drawing:
             try:
-                expanded = blend_overlay(generated, png, drawing, item['understanding'], print_width_mm, font_path)
+                expanded = blend_overlay(generated, png, drawing, item['understanding'], print_width_mm,
+                                         font_path, force=item['figure_type'] == 'force')
             except (ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError) as exc:
                 record['attempts'].append(dict(attempt=attempt, source_sha256=source_hash,
                                                drawing_method='hybrid', validation_status='render_error',
-                                               error=str(exc), background_sha256=sha256(generated)))
+                                               error=str(exc), background_sha256=digest))
                 record.update(state='needs_retry' if attempt < MAX_ATTEMPTS else 'failed',
                               generated=False, failed=attempt >= MAX_ATTEMPTS, reason=str(exc))
                 return
@@ -707,7 +782,10 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
             with png.open('xb') as stream:
                 stream.write(generated.read_bytes())
             method = 'generative'
-        hashes = {'png_sha256': sha256(png), 'background_sha256': sha256(generated)}
+        hashes = {'png_sha256': sha256(png), 'background_sha256': digest}
+        if (hashes['png_sha256'] if method == 'generative' else sha256(generated)) != digest:
+            png.unlink(missing_ok=True)
+            raise ValueError('Host attachment changed during rendering')
         if method == 'hybrid':
             hashes['registration'] = expanded['registration']
         svg_relative = None
@@ -1013,6 +1091,8 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
         image_format = previous.get('image_format', 'svg')
     if previous and mode is None and response is None:
         mode = previous['image_mode']
+    if previous and redraw_strategy is None and response is None and mode == 'redraw':
+        redraw_strategy = previous.get('redraw_strategy', 'faithful')
     choice = plan(document,mode=mode,response=response,redraw_strategy=redraw_strategy,image_format=image_format)
     if choice['status']=='awaiting_confirmation':
         raise ValueError(choice['prompt'])
@@ -1029,6 +1109,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
     prv_dir = (_resolve_preview_dir(base, output_dir, choice['task_id'], preview_dir)
                if (image_format == 'svg' or (automatic and image_format == 'both')) and choice['image_mode'] == 'redraw' else None)
     ledger = {'schema_version':1,'auto_format':automatic,'task_id':choice['task_id'],'image_mode':choice['image_mode'],
+              'drawing_plan': choice['drawing_plan'],
               'image_format':image_format,
               'image_fallback':fallback,
               'clean_fallback':bool(clean_fallback),
@@ -1131,6 +1212,8 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
             if record.get('state') in {'validated','failed'}:
                 continue
             if figure.get('subfigures'):
+                if ledger['drawing_plan'][fid]['preferred'] == 'fallback':
+                    raise ValueError('Group cannot be reliably redrawn')
                 record['is_group'] = True
                 old_subs = {s['subfigure_id']: s for s in record.get('subfigures', [])}
                 reuse_subs = {s['subfigure_id']: s for s in reusable.get('subfigures', [])}
@@ -1155,7 +1238,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                         if candidate and (not old_source or list(_verify_evidence(candidate, reuse_base, old_source))):
                             candidate = None
                         _generate_or_reuse(sub, sr, figure, base, output_dir, font_path, renderer,
-                                           (candidate, reuse_base),
+                                           (candidate, reuse_base), route=ledger['drawing_plan'][f'{fid}:{sid}'],
                                            image_format=image_format, preview_dir=prv_dir,
                                            enforce_key_facts=enforce_key_facts, print_target=print_target)
                     except (ValueError, KeyError, TypeError, OSError) as exc:
@@ -1181,7 +1264,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                 if candidate and list(_verify_evidence(candidate, reuse_base, prior_def['source_path'])):
                     candidate = None
                 _generate_or_reuse(figure, record, figure, base, output_dir, font_path, renderer,
-                                   (candidate, reuse_base),
+                                   (candidate, reuse_base), route=ledger['drawing_plan'][fid],
                                    image_format=resolve_format([figure]) if automatic else image_format,
                                    preview_dir=prv_dir,
                                    enforce_key_facts=enforce_key_facts, print_target=print_target)
@@ -1248,7 +1331,9 @@ def review_groups(kind, group=False, hybrid=False):
 def review_template(ledger):
     rows = []
     strategy = strategy_for(ledger['image_mode'], previous=ledger)
-    profiles = drawing_plan(figures(ledger['document']), strategy, ledger.get('image_format', 'svg')) if strategy else {}
+    profiles = ledger.get('drawing_plan')
+    if profiles is None:
+        profiles = drawing_plan(figures(ledger['document']), strategy, ledger.get('image_format', 'svg')) if strategy else {}
     for (fid, sid, attempt, group), source, entry, record, _ in _review_rows(ledger):
         if record['state'] == 'validated':
             continue
@@ -1649,6 +1734,8 @@ def complete(ledger, reviews, base, *, font_path=None):
                                 'failed_figures':[r['figure_id'] for r in ledger['records'] if r['failed']],
                                 'skipped_photos':[r['figure_id'] for r in ledger['records'] if r['state']=='skipped_photo'],
                                 'fallback_figures':used_fallback}
+    if ledger.get('drawing_plan'):
+        result['figure_processing']['drawing_plan'] = deepcopy(ledger['drawing_plan'])
     if ledger.get('task_version'):
         result['figure_processing']['task_version'] = ledger['task_version']
     if fallback_errors:
@@ -1849,6 +1936,8 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                                    enforce_key_facts=enforce_key_facts, print_target=print_target)
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 record.update(state='failed', failed=True, reason=str(exc))
+    new_ledger['drawing_plan'] = drawing_plan(figures(doc), new_ledger['redraw_strategy'], image_format,
+                                              doc['figure_task'].get('host_image', 'unknown'))
     new_ledger.update(figure_activity(new_ledger))
     return new_ledger
 

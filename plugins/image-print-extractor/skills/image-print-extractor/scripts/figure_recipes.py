@@ -78,7 +78,7 @@ def materialize(document, *, isolate=False):
     return document
 
 
-def blend_overlay(path, output, drawing, facts, width_mm, font):
+def blend_overlay(path, output, drawing, facts, width_mm, font, *, force=False):
     """Align a checked line/label layer to black registration points on a generated background."""
     from PIL import Image, ImageChops
     from io import BytesIO
@@ -112,6 +112,15 @@ def blend_overlay(path, output, drawing, facts, width_mm, font):
     # Registration points must touch a real overlay endpoint as well as background ink.
     points = [pt for el in expanded['elements'] for pt in el.get('points', [])]
     points.extend(el['at'] for el in expanded['elements'] if 'at' in el)
+    if force:
+        arrows = {spec['element_id'] for spec in truth['arrows']}
+        for el in expanded['elements']:
+            if el['id'] in arrows:
+                if el['kind'] != 'line' or el.get('arrow') != 'end':
+                    raise ValueError('Force overlay requires a directed line for each force')
+                x, y = el['points'][0]
+                if not any(abs(ax-x) < .5 and abs(ay-y) < .5 for ax, ay in anchors):
+                    raise ValueError('Registration required at every force application point')
     for x, y in anchors:
         if not (0 <= x < w and 0 <= y < h):
             raise ValueError('Registration point outside image')

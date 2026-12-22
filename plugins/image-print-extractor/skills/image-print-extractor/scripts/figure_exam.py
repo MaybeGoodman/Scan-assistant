@@ -177,3 +177,26 @@ def verify_blanks(path, facts):
             white.paste(part, mask=part.getchannel('A'))
             if white.convert('L').getextrema()[0] < 160:
                 raise ValueError(f'Protected blank {i+1} contains ink')
+
+
+def verify_tube_depths(scene, checks):
+    """Compare specified tube ends to their own liquid line, even in intentionally wrong options."""
+    if not isinstance(checks, list) or not checks:
+        raise ValueError('Expected tube_depths checks')
+    elements = {e['id']: e for e in scene['elements']}
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ValueError('Invalid tube_depths check')
+        tube = elements.get(check.get('tube'))
+        level = elements.get(check.get('surface'))
+        end = check.get('end', 'last')
+        if (not tube or not level or tube is level or end not in ('first', 'last')
+                or type(check.get('submerged')) is not bool
+                or any(e['kind'] not in ('line', 'polyline') for e in (tube, level))
+                or len(level.get('points', [])) != 2 or len(tube.get('points', [])) < 2):
+            raise ValueError('Expected a tube endpoint and a horizontal liquid surface')
+        (left, height), (right, other) = level['points']
+        x, y = tube['points'][0 if end == 'first' else -1]
+        if (height != other or not min(left, right) < x < max(left, right)
+                or y == height or (y > height) != check['submerged']):
+            raise ValueError(f"Tube depth mismatch: {tube['id']} / {level['id']}")

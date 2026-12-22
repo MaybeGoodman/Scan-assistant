@@ -23,7 +23,7 @@ from confirmation import STRATEGIES, strategy_for
 from figure_drawing import IMAGE_FORMATS, check_black_white, compose_group_tiles, normalize_image_format, render as render_figure, render_placeholder_svg_tile, render_placeholder_tile
 from select_content import CATEGORIES, SCOPES, select_file
 from figure_workflow import (FALLBACKS, ReviewSubmissionError, check_filled, complete, failed_figures,
-                             fallback_choice, figure_activity, generate, plan, prepare_repair,
+                             fallback_choice, figure_activity, generate, plan, prepare_repair, overlay_patch, check_retry_inputs,
                              review_template, text_document)
 from pdf_batches import load as load_progress, status as batch_status
 
@@ -747,14 +747,20 @@ def parse_drawings(values):
     return drawings
 
 
-def read_patch(path, base):
+def read_patch(path, base, target=None, previous=None):
     path = Path(path).resolve()
     if not path.is_relative_to(base):
         raise ValueError(f'--drawing 必须位于工作目录内：{path}')
     patch = read_json(path)
+    if isinstance(patch, dict) and set(patch) in ({'overlay'}, {'label_moves'}):
+        key = next(iter(patch))
+        if not isinstance(patch[key], dict) or previous is None:
+            raise ValueError('Expected an overlay patch and a previous ledger')
+        ledger = read_json(previous) if isinstance(previous, Path) else previous
+        return {'drawing': overlay_patch(ledger, target, patch[key], base, moves=key == 'label_moves')}
     if (not isinstance(patch, dict) or not patch or set(patch) - {'layout', 'drawing'}
             or any(not isinstance(value, dict) for value in patch.values())):
-        raise ValueError(f'{path} 只能包含 drawing 或 layout 对象')
+        raise ValueError(f'{path} 只能包含 drawing、overlay、label_moves 或 layout 对象')
     return patch
 
 
@@ -774,7 +780,7 @@ def patch_drawings(run, state, drawings):
     document = read_json(run.base / state['files']['figure_source'])
     figs = {f['figure_id']: f for f in document['figure_task']['figures']}
     for target_key, path in drawings.items():
-        patch = read_patch(path, run.base)
+        patch = read_patch(path, run.base, target_key, run.base / state['files']['reviewed_ledger'])
         fid, sep, sid = target_key.partition(':')
         figure = figs[fid]
         if sep:
@@ -861,6 +867,7 @@ def _retry(run, state, source):
     previous = read_json(run.base / state['files']['reviewed_ledger'])
     document = read_json(source)
     attempt = state['attempt'] + 1
+    check_retry_inputs(previous, document, run.base)
     # generate() enforces: same task, mode and text; unchanged understanding/association; retry limit.
     ledger = generate(document, run.base, run.images(), mode=state['options']['image_mode'],
                       previous=previous, font_path=state['options']['font'],
@@ -914,7 +921,7 @@ def repair_command(state_path, new_run_id, *, targets, drawings=None, fact_corre
     prev_ledger = read_json(prev_run.base / prev_state['files']['reviewed_ledger'])
     loaded_drawings, loaded_layouts = {}, {}
     for target_key, path in (drawings or {}).items():
-        patch = read_patch(path, new_run.base)
+        patch = read_patch(path, new_run.base, target_key, prev_ledger)
         if 'drawing' in patch:
             loaded_drawings[target_key] = patch['drawing']
         if 'layout' in patch:

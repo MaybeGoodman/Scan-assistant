@@ -6,9 +6,9 @@
 
 1.6.0 起参见[模板、分层绘制与复核](figure-p1.md)。混合卷中 auto 为独立技术图保留 SVG 及内部预览，宿主图或叠加图交付 PNG。含位图的图组按整组布局合成。预检缓存不包含复核结论，任何命中仍要按任务显示宽度检查可读性并对照真实原图。
 
-重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画直接安排生图；复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数、受力和光路等采用可校验的结构化绘制。显式指定格式优先。
+重绘优先使用宿主可用的生图工具，先保证题意、科学事实、原题错误选项和可读性，再决定文件格式。默认 `--image-format auto`。普通插画优先安排宿主生图。复杂实验装置、非定量机械结构、运动或生物示意在确认不依赖精确数据后标记 `allow_generative:true`，获准重绘的教学照片也需此标记。电路、几何、定量曲线、读数和光路采用可校验的结构化绘制。受力图可用宿主生成无字主体，力箭头须按独立事实定位。显式指定格式优先。
 
-在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。逐项执行 `host_image_jobs`，查看原图并实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。
+在写绘图数据前用 `figure_workflow.py plan source.json --image-mode redraw`（source 为筛选后的图文，传入已确认策略和格式）。按当前任务的实测能力填写 `figure_task.host_image`，默认 unknown。逐项检查 `host_image_jobs`，有 check_capability 时先确认能力。background_only 为真时只画无字主体。查看原图并在可用时实际调用宿主生图工具，使用题干、对象、状态和标注约束，白底黑线，禁止补答案或改正错误选项。将真实结果在输入目录规范化为 PNG，填入 `drawing.generated_png`，再运行流水线。宿主不可用时优先准备可验证的 scene，否则填 `drawing.tool_unavailable:true` 并按 A/D 处理。不得声称脚本已调用生图。
 
 预检与正式生成使用相同的单图、子图检查。预检 Word 加 `--print-target word`，最终图组与页面仍须对照复核。
 
@@ -215,3 +215,12 @@ Word 是否需要输出继续按 pdf-word.md 的独立选择执行。已明确�
 - `evidence_changed` 表示证据文件缺失或异动。恢复原登记字节后重新核验，或新开运行并用 `--reuse-from` 复用无关的通过项。受影响图件、依赖它的合成图及 Word 交付须重新核验。
 - 对 `needs_retry` 中的合成图，可提交 `{"layout": {...}}`，也可指定待修的子图绘图文件。修订后仅复核真正重新生成的子图和变化的父图。同一次修订中的 `unreliable` 或用完重试机会的图在 `failed_figures` 单列。
 - 跨轮传入 `pipeline.py run --reuse-from <state 或 ledger>`，或给 `figure_workflow.py generate` 相同选项。单图、子图、合成图和允许保留的原图以通过的实际字节复用。台账分别列出 `reused_figures` 和 `redrawn_figures`。
+
+## 1.7.1 宿主能力与局部返修
+
+1. 在当前任务已有真实返回图时，可用 `python doctor.py --workflow images --host-sample returned.png` 检查规范化附件。把 verified_host_image 写入 figure_task.host_image。取值为 available、unavailable 或 unknown。单独声明 available 仍缺少回读证据。已确认无工具可传 --host-image unavailable。不能用原图或模拟图冒充真实返回。无需额外付费发图来探测能力。
+2. 仅处理计划中已获准的生图任务。unknown 的 check_capability 为真，先核对宿主当前工具和权限。已知不可用时提供可靠场景或执行既定回退。结果未知时先找原请求，不自动重发。已有生成附件优先验图，可加 drawing.generated_sha256 绑定规范化文件。宿主调用方负责确认来源。脚本只验证本地文件、摘要、尺寸与黑白要求。
+3. preflight 传与正式任务相同的 --redraw-strategy、--image-format 和打印目标。drawing_plan 按图或组号:子图号提供 preferred、reason、dependencies、alternatives。旧 method 字段表示支持的类型。最终实际方法查看 figure_processing.assets 的 method 和 tiles。组内有一幅成功不能替代组合复核。
+4. 受力图保持 force 类型。仅主体外形允许生图时，设 allow_generative 为真，并在 understanding.overlay_facts 中独立写 objects、arrows 和所需 labels。底图不带文字和箭头。叠加层中每个力用末端箭头直线，作用点分别提供 anchors 或 snap，检查方向、起点、对象及文字。纯位图不能替代。电路、读数、定量关系等沿用精确场景。
+5. 涉及导管深度的装置图在 understanding.tube_depths 独立列出管口与液面图元，例如 `[{"tube":"inlet","surface":"level","end":"last","submerged":true}]`。使用展开场景中 line 或 polyline 的编号。液面为水平两点，管口选 first 或 last（默认）。所选端点须在液面水平范围内，落在液面线上视为不确定。submerged 按原图写，禁止依据理想接法修正题设。高低、连通和密封仍需目视复核。
+6. retry 和 repair 沿用 --drawing f1=patch.json。只移动一处文字时，补丁为 `{"label_moves":{"force":[300,120]}}`，force 为原叠加层 label 图元的 id，坐标使用该层画布单位。该标注的旧备选位置会清除。替换整层则用 `{"overlay":{...}}`，提供完整 scene 和锚点。二者只能选一。底图从原台账绑定，禁止同时换图。底图改变须重新确认并用完整 drawing 更新。换层后重新定位、检查留白并复核。理解有变化仍走事实纠正。管路修改只提交受影响子图，联动项按原依赖组处理。
