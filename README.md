@@ -11,7 +11,9 @@
 
 插件包含两个技能：`image-print-extractor`（原题提取）和 `similar-question-generator`（同类题生成）。两者共用同一组脚本。
 
-## 1.7.1 候选版本
+## 1.7.2 候选版本
+
+[断点恢复与生图请求登记](docs/Scan-assistant-P23.md)让中断的任务从单图、子图或已导出的 Word 接着做，并避免重复发送可能收费的生图请求。中断后说“继续刚才的任务”即可，也可运行 `pipeline.py resume <任务目录>` 查看进度。
 
 [图片分层绘制与局部返修](docs/Scan-assistant-P22.md)支持按宿主能力安排生图、复用已核验底图移动标注，并检查受力箭头和导管深度。默认 auto，SVG 可选。
 
@@ -74,7 +76,7 @@ Codex 中上传图片后输入：
 
 ## 更新
 
-Codex：已从此 GitHub 来源安装的用户先运行 `codex plugin marketplace upgrade scan-assistant` 刷新来源，再在插件目录更新或重新安装“图片印刷体提取”，并开启新任务。当前候选版本为 `1.7.1`，见[更新记录](CHANGELOG.md)。
+Codex：已从此 GitHub 来源安装的用户先运行 `codex plugin marketplace upgrade scan-assistant` 刷新来源，再在插件目录更新或重新安装“图片印刷体提取”，并开启新任务。当前候选版本为 `1.7.2`，见[更新记录](CHANGELOG.md)。
 
 Claude：添加市场时开启“自动同步”即可随仓库更新；Claude Code 用户运行 `claude plugin marketplace update scan-assistant` 后重新安装或更新插件。
 

@@ -388,6 +388,26 @@ class HostRequestTests(Case):
         requests.receive(self.root, operation, request_id='host-1')
         self.assertEqual(report()['first_pass_rate'], 1.0)
 
+    def test_command_line_round_trip(self):
+        def cli(*args, code=0):
+            done = subprocess.run([sys.executable, '-X', 'utf8', str(Path(requests.__file__)), *map(str, args)],
+                                  capture_output=True, text=True, encoding='utf-8')
+            self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+            return json.loads(done.stdout)
+        source, original = self.save(), ('--source', self.source)
+        self.assertEqual(cli('plan', source, *original)['to_send'], ['f1'])
+        operation = cli('send', source, *original, '--target', 'f1')
+        self.assertEqual(cli('send', source, *original, '--target', 'f1')['action'], 'blocked')
+        self.host(operation)
+        cli('receive', self.root, '--operation', operation['operation_id'], '--request-id', 'h1',
+            '--file', f"f1={operation['save_as']['f1']}")
+        cli('settle', self.root, '--operation', operation['operation_id'], '--outcome', 'failed', '--by', 'host',
+            '--note', 'too late', code=1)
+        self.assertEqual(cli('reconcile', self.root)['requests'][0]['stage'], 'attachment_verified')
+        self.assertEqual(cli('bind', source, *original, '--output', self.root / 'bound.json')['attached'], ['f1'])
+        self.assertEqual(cli('receipts', self.root, '--run-id', 'exam')['status'], 'ok')
+        self.assertEqual(cli('status', self.root)['request_count'], 1)
+
     def test_ledger_holds_no_exam_text(self):
         self.f['understanding']['stem_context'] = '学生张三的题干'
         self.recover()
@@ -809,6 +829,27 @@ class LeftoverTests(Case):
         self.assertTrue(block['fallback']['cleaned'])
         self.assertEqual(sha256(self.root / block['path']), block['fallback']['cleaned_sha256'])
         self.assertNotEqual(block['fallback']['cleaned_sha256'], block['fallback']['source_sha256'])
+
+    def test_missing_formula_module_is_reported(self):
+        """Found on the real papers: LibreOffice without Math leaves formulas blank and said nothing."""
+        program = self.root / 'program'
+        program.mkdir()
+        soffice = program / 'soffice'
+        for name in ('soffice', 'libswlo.so'):
+            (program / name).write_bytes(b'')
+        self.assertTrue(pages._lacks_math(soffice))
+        (program / 'libsmlo.so').write_bytes(b'')
+        self.assertFalse(pages._lacks_math(soffice))
+        self.assertFalse(pages._lacks_math(self.source))
+        pipeline.review_command(self.state, fill(self.run_exam()))
+
+        def export(source, target, timeout):
+            make_pdf(target, 1)
+            return {'version': 'x', 'math': False}
+        with mock.patch.object(pages, '_libreoffice_pdf', export):
+            record = pages.render_review(self.root / 'out.docx', self.root / 'pages.json', renderer='libreoffice')
+        self.assertIn('公式组件', record['warnings'][0])
+        self.assertEqual(record['environment']['math'], False)
 
     def test_plain_reagent_formulas_are_upright(self):
         from figure_drawing import label_styles

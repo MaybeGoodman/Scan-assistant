@@ -37,6 +37,7 @@ python exam_report.py /work/exam-work --host-log /work/receipts.jsonl --wall-sec
 ```
 
 - 请求按时间顺序提供，同一 request_id 的累计回执更新已有字段。另一次实发请求须另用编号。stage 可为 read、model、host_image、review。human_wait、image_wait 是独立等待区间，各用唯一编号，不算调用。关联图用 figures，留空表示未分配。确有金额才填 cost 和 currency（USD、CNY、JPY、EUR）。
+- 使用过[请求登记](figure-resume.md)时，可用 `host_requests.py receipts` 直接生成生图回执行。
 - 超时或结果未知先查原请求。失败回执可用 reason 标注 source_unclear、host_unavailable、request_unknown、attachment_missing、data_conflict、collision、blank_ink、review_rejected、export_error。报告给出建议，不能替代原图复核。
 - figure-events.json 保存在任务工作目录。用图号关联计划、候选、合成和台账变化。报告仅展示请求编号摘要。局部修订看 parent_run_id 与 reused。统计异常时先查日志完整性，不要为补日志重新生图。旧任务仅展示已有 metrics.json，旧宿主日志沿用 usage_metrics.py。
 
