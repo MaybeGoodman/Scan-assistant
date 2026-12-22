@@ -11,7 +11,9 @@
 
 插件包含两个技能：`image-print-extractor`（原题提取）和 `similar-question-generator`（同类题生成）。两者共用同一组脚本。
 
-## 1.7.2 候选版本
+## 1.7.3 候选版本
+
+[运行规则精简](docs/Scan-assistant-runtime-rules.md)合并了重复要求，按任务只读需要的部分。功能、命令和默认值不变。
 
 [断点恢复与生图请求登记](docs/Scan-assistant-P23.md)让中断的任务从单图、子图或已导出的 Word 接着做，并避免重复发送可能收费的生图请求。中断后说“继续刚才的任务”即可，也可运行 `pipeline.py resume <任务目录>` 查看进度。
 
