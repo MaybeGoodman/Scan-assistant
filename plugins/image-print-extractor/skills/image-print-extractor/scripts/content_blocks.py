@@ -22,10 +22,15 @@ def reviewed_blocks(document):
             validate_redraw_metadata(item)
         if 'fallback' in item:
             data = item['fallback']
-            digest = data.get('source_sha256') if isinstance(data, dict) else None
-            if (item.get('type') != 'image' or not isinstance(data, dict) or set(data) != {'reason', 'source_sha256'}
-                    or data['reason'] not in {'failed', 'photo'} or not isinstance(digest, str) or len(digest) != 64
-                    or any(c not in '0123456789abcdef' for c in digest)):
+            keys = {'reason', 'source_sha256'}
+            digests = ['source_sha256']
+            if isinstance(data, dict) and 'cleaned' in data:  # --clean-fallback keeps both digests.
+                keys |= {'cleaned', 'cleaned_sha256'}
+                digests.append('cleaned_sha256')
+            if (item.get('type') != 'image' or not isinstance(data, dict) or set(data) != keys
+                    or data.get('cleaned', True) is not True or data['reason'] not in {'failed', 'photo'}
+                    or any(not isinstance(data[key], str) or not re.fullmatch('[0-9a-f]{64}', data[key])
+                           for key in digests)):
                 raise ValueError('Invalid original-image fallback metadata')
         for key in ('runs', 'cells'):
             if key in item:

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from _common import read_json, replace_atomic, sha256, write_new
+from _common import read_json, replace_atomic, sha256, task_lock, write_new
 
 MAX_BATCH_SIZE = 20
 TASK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
@@ -153,7 +153,14 @@ def image_ids(blocks):
 
 
 def commit(progress, batch, blocks_file):
-    progress, blocks_file = Path(progress).resolve(), Path(blocks_file).resolve()
+    progress = Path(progress).resolve()
+    if not progress.is_file():
+        raise FileNotFoundError(progress)
+    with task_lock(progress.with_suffix('.lock')):
+        return _commit(progress, batch, Path(blocks_file).resolve())
+
+
+def _commit(progress, batch, blocks_file):
     state = load(progress)
     relative = inside(progress.parent, blocks_file)
     entry = next((b for b in state['batches'] if b['batch'] == batch), None)
@@ -208,8 +215,6 @@ def merge(progress, output):
     state = load(progress)
     if output.parent != progress.parent:
         raise ValueError('合并输出必须与进度文件位于同一目录，以保持图片相对路径')
-    if output.exists():
-        raise FileExistsError(f'输出已存在：{output}')
     unfinished = [b['batch'] for b in state['batches'] if b['status'] != 'done']
     if unfinished:
         raise ValueError(f'仍有未完成批次：{unfinished}')
@@ -302,6 +307,15 @@ def merge(progress, output):
         if missing:
             result['index_check'] = {'missing_blocks': missing,
                                      'note': '题目或材料引用的块不在已合并批次中（可能缺页或题目被页范围切断）'}
+    if output.exists():
+        # Repeating a finished merge after an interruption is harmless; anything else is not ours to replace.
+        try:
+            same = read_json(output) == result
+        except ValueError:
+            same = False
+        if not same:
+            raise FileExistsError(f'输出已存在：{output}')
+        return result
     write_new(output, result)
     return result
 

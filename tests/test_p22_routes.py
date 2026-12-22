@@ -62,7 +62,10 @@ class Routes(unittest.TestCase):
         bg = self.root/'background.png'
         self.assertEqual(diagnose('images', host_sample=bg)['verified_host_image'], 'available')
         self.f['drawing']['generated_sha256'] = 'wrong'
-        self.assertEqual(self.render()['records'][0]['state'], 'failed')
+        # 1.7.2: the wrong file is refused, but the right one may still be submitted once.
+        record = self.render()['records'][0]
+        self.assertEqual((record['state'], record['attempts']), ('needs_retry', []))
+        self.assertIn('digest mismatch', record['reason'])
 
     def test_group_safety(self):
         self.doc = groups.FigureReviewTests.group(self)

@@ -234,6 +234,10 @@ def _element_tokens(word):
     return tokens
 
 
+# Unambiguous textbook reagents made only of one-letter symbols; other letter pairs stay geometry labels.
+PLAIN_FORMULAS = {'KI', 'KOH', 'KSCN'}
+
+
 def looks_chemical(runs):
     """Element symbols stay upright. Recognised: two-letter IUPAC element symbols (Na, Cl, Fe),
     multi-element groups before a numeric subscript (CO2, SO4), or an element followed by a numeric
@@ -244,7 +248,7 @@ def looks_chemical(runs):
         if script == 'normal':
             for word in re.findall(r'[A-Za-z]+', text):
                 tokens = _element_tokens(word)
-                if tokens and any(len(tok) == 2 for tok in tokens):
+                if word in PLAIN_FORMULAS or tokens and any(len(tok) == 2 for tok in tokens):
                     return True
             following = runs[index + 1] if index + 1 < len(runs) else None
             if (following and following.get('script', 'normal') == 'sub'

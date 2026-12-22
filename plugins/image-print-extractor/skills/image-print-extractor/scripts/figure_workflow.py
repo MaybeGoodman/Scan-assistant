@@ -38,6 +38,10 @@ FALLBACKS = ('placeholder','original')
 LABEL_FORBIDDEN = re.compile(r'[\[\]\n\r]')
 
 
+class AttachmentError(ValueError):
+    """The host picture is absent, unreadable or not the registered file; the figure itself is still drawable."""
+
+
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf-8')).hexdigest()
 
@@ -243,20 +247,30 @@ def check_retry_inputs(previous, document, base):
                     raise ValueError(f'{fid}: identical render error input, correct the drawing before retry')
 
 
-def drawing_plan(candidates, strategy, image_format, host_image='unknown'):
+def item_format(item, image_format, automatic):
+    """Auto tasks stay per-item: an SVG chosen for the first scenes must not forbid a later host picture."""
+    if automatic and image_format == 'svg' and resolve_format([dict(item, relation='main', subfigures=None)]) == 'png':
+        return 'png'
+    return image_format
+
+
+def drawing_plan(candidates, strategy, image_format, host_image='unknown', automatic=False):
     profiles = {}
     for item in candidates:
         if not (eligible(item) or skipped_photo(item)):
             continue
         fid = item['figure_id']
-        profiles[fid] = drawing_profile(item, strategy, image_format, host_image)
+        profiles[fid] = drawing_profile(item, strategy, image_format if item.get('subfigures') else
+                                        item_format(item, image_format, automatic), host_image)
         for sub in item.get('subfigures', []):
-            profiles[f"{fid}:{sub['subfigure_id']}"] = drawing_profile(sub, strategy, image_format, host_image)
+            profiles[f"{fid}:{sub['subfigure_id']}"] = drawing_profile(
+                sub, strategy, item_format(sub, image_format, automatic), host_image)
     return profiles
 
 
-def plan(document, *, mode=None, response=None, redraw_strategy=None, image_format='auto'):
+def plan(document, *, mode=None, response=None, redraw_strategy=None, image_format='auto', automatic=None):
     candidates = figures(document)
+    automatic = image_format == 'auto' if automatic is None else automatic
     image_format = resolve_format(candidates, image_format)
     if mode not in {None,'ignore','preserve','redraw'}:
         raise ValueError('Unknown image mode')
@@ -278,7 +292,7 @@ def plan(document, *, mode=None, response=None, redraw_strategy=None, image_form
                 'image_mode':None,'prompt':prompt,'questions':menu,'figure_ids':valid}
     strategy = strategy_for(choice, redraw_strategy or reply.get('redraw_strategy'))
     host_image = document['figure_task'].get('host_image', 'unknown')
-    profiles = drawing_plan(candidates, strategy, image_format, host_image) if strategy else {}
+    profiles = drawing_plan(candidates, strategy, image_format, host_image, automatic) if strategy else {}
     warnings = []
     for item in candidates:
         if eligible(item) and item.get('figure_group_id') and not item.get('subfigures'):
@@ -463,6 +477,17 @@ def _validate_key_facts(item, raw_scene, expanded_scene, *, enforce=False):
                 raise ValueError(f'Key fact check failed for {eid}: expected {exp}, got {actual[eid]}')
 
 
+def _attachment_lost(item, base):
+    generated = (item.get('drawing') or {}).get('generated_png')
+    if not generated:
+        return False
+    try:
+        image_source(base, generated)
+    except (ValueError, OSError):
+        return True
+    return False
+
+
 def _definition_key(item, figure, base, source_hash, renderer):
     definition = {key: value for key, value in item.items() if key not in ('source_path', 'subfigures')}
     association = {key: figure.get(key) for key in
@@ -566,6 +591,8 @@ def _generate_or_reuse(item, record, figure, base, output_dir, font_path, render
     if record.get('state') == 'validated':
         # A layout-only retry can change the physical scale without changing any pixels.
         entry = record['attempts'][-1]
+        if _attachment_lost(item, base):
+            return  # The accepted output has its own digest; a lost background cannot undo its review.
         key = _definition_key(item, figure, base, sha256(image_source(base, source)), renderer)
         if entry.get('reuse_key') != key:
             scene = item.get('drawing', {}).get('scene')
@@ -577,8 +604,8 @@ def _generate_or_reuse(item, record, figure, base, output_dir, font_path, render
         return
     if record.get('state') in {'pending', None}:
         source_hash = sha256(image_source(base, source))
-        key = _definition_key(item, figure, base, source_hash, renderer)
-        if reuse:
+        key = None if _attachment_lost(item, base) else _definition_key(item, figure, base, source_hash, renderer)
+        if reuse and key:
             old, old_base = reuse
             fid = figure['figure_id']
             stem = f'figure-{fid}-{sid}-reused' if sid else f'figure-{fid}-reused'
@@ -649,6 +676,23 @@ def _print_width_mm(figure, subfigure_id=None, print_target='standalone'):
         display = min(float(explicit) if explicit else WORD_TEXT_WIDTH_MM, total / 100 * 25.4)
         return own / total * display
     return float(explicit or GROUP_PRINT_WIDTH_MM) / max(1, cols)
+
+
+def _host_attachment(base, drawing, source, source_hash):
+    try:
+        generated = image_source(base, drawing['generated_png'])
+        digest = sha256(generated)
+    except (ValueError, OSError) as exc:
+        raise AttachmentError(f'Host attachment missing or unreadable: {type(exc).__name__}') from exc
+    if generated.resolve() == source.resolve() or digest == source_hash:
+        raise ValueError('A crop or copy is not a generated illustration')
+    if 'generated_sha256' in drawing and drawing['generated_sha256'] != digest:
+        raise AttachmentError('Host attachment digest mismatch')
+    try:
+        check_black_white(generated)
+    except (ValueError, OSError, SyntaxError) as exc:
+        raise AttachmentError(f'Host attachment is truncated or not normalized black and white: {exc}') from exc
+    return generated, digest
 
 
 @stage("candidate")
@@ -757,13 +801,15 @@ def _generate_one_item(item, record, fid, subid, base, output_dir, font_path, pa
             raise ValueError('Non-technical figure requires scene, generated_png or tool_unavailable')
         if (item['figure_type'] == 'force' or item['understanding'].get('overlay_facts')) and 'overlay' not in drawing:
             raise ValueError('Missing required precision overlay')
-        generated = image_source(base, drawing['generated_png'])
-        digest = sha256(generated)
-        if generated.resolve() == source.resolve() or digest == source_hash:
-            raise ValueError('A crop or copy is not a generated illustration')
-        check_black_white(generated)
-        if 'generated_sha256' in drawing and drawing['generated_sha256'] != digest:
-            raise ValueError('Host attachment digest mismatch')
+        try:
+            generated, digest = _host_attachment(base, drawing, source, source_hash)
+        except AttachmentError as exc:
+            # Nothing was drawn, so the drawing budget is untouched. A bounded number of re-submissions
+            # lets a lost or truncated (already paid) picture be restored before the fallback applies.
+            lost = record['attachment_errors'] = record.get('attachment_errors', 0) + 1
+            record.update(state='needs_retry' if lost < MAX_ATTEMPTS else 'failed', generated=False,
+                          failed=lost >= MAX_ATTEMPTS, reason=str(exc))
+            return
         png.parent.mkdir(parents=True, exist_ok=True)
         if 'overlay' in drawing:
             try:
@@ -1093,7 +1139,8 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
         mode = previous['image_mode']
     if previous and redraw_strategy is None and response is None and mode == 'redraw':
         redraw_strategy = previous.get('redraw_strategy', 'faithful')
-    choice = plan(document,mode=mode,response=response,redraw_strategy=redraw_strategy,image_format=image_format)
+    choice = plan(document,mode=mode,response=response,redraw_strategy=redraw_strategy,image_format=image_format,
+                  automatic=automatic)
     if choice['status']=='awaiting_confirmation':
         raise ValueError(choice['prompt'])
     strategy = strategy_for(choice['image_mode'], choice['redraw_strategy'] if response is not None else redraw_strategy, previous)
@@ -1239,7 +1286,7 @@ def generate(document, base, output_dir, *, mode=None, response=None, previous=N
                             candidate = None
                         _generate_or_reuse(sub, sr, figure, base, output_dir, font_path, renderer,
                                            (candidate, reuse_base), route=ledger['drawing_plan'][f'{fid}:{sid}'],
-                                           image_format=image_format, preview_dir=prv_dir,
+                                           image_format=item_format(sub, image_format, automatic), preview_dir=prv_dir,
                                            enforce_key_facts=enforce_key_facts, print_target=print_target)
                     except (ValueError, KeyError, TypeError, OSError) as exc:
                         sr.update(state='failed', failed=True, reason=str(exc))
@@ -1817,6 +1864,7 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
         'redraw_strategy': strategy_for(previous_ledger['image_mode'], previous=previous_ledger),
         'image_fallback': previous_ledger.get('image_fallback', 'placeholder'),
         'disallow_handwriting_fallback': previous_ledger.get('disallow_handwriting_fallback', False),
+        'clean_fallback': bool(previous_ledger.get('clean_fallback', False)),
         'enforce_key_facts': enforce_key_facts,
         'print_target': print_target,
         'output_dir': output_dir.relative_to(base).as_posix(),
@@ -1899,7 +1947,7 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
                 sr.pop('dependency_failed', None)
                 try:
                     _generate_or_reuse(sdef, sr, figure, base, output_dir, font_path, renderer,
-                                       image_format=image_format, preview_dir=prv_dir,
+                                       image_format=item_format(sdef, image_format, new_ledger['auto_format']), preview_dir=prv_dir,
                                        enforce_key_facts=enforce_key_facts, print_target=print_target)
                 except (ValueError, KeyError, TypeError, OSError) as exc:
                     sr.update(state='failed', failed=True, reason=str(exc))
@@ -1937,7 +1985,8 @@ def prepare_repair(previous_ledger, base, output_dir, *, targets, updated_drawin
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 record.update(state='failed', failed=True, reason=str(exc))
     new_ledger['drawing_plan'] = drawing_plan(figures(doc), new_ledger['redraw_strategy'], image_format,
-                                              doc['figure_task'].get('host_image', 'unknown'))
+                                              doc['figure_task'].get('host_image', 'unknown'),
+                                              new_ledger['auto_format'])
     new_ledger.update(figure_activity(new_ledger))
     return new_ledger
 

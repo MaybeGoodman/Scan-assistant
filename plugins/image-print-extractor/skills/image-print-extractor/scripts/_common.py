@@ -1,10 +1,12 @@
 """Shared internal helpers for Scan-assistant scripts (file I/O, hashing, path safety, constants)."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 
 RUN_ID = re.compile(r'[A-Za-z0-9_-]{1,32}')
 OUTPUT_MODES = ('original', 'student')
@@ -38,12 +40,96 @@ def write_new(path, value):
     """Create a new UTF-8 JSON file exclusively; fails if the file already exists."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('x', encoding='utf-8') as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2)
+    data = json.dumps(value, ensure_ascii=False, indent=2)
+    if path.exists():
+        raise FileExistsError(17, 'File exists', str(path))
+    # Link a finished temporary file: a killed process never leaves a truncated JSON under the final name.
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(data)
+        os.chmod(tmp_name, 0o644)  # mkstemp is owner-only; keep ordinary permissions for deliverables.
+        try:
+            os.link(tmp_name, path)
+        except FileExistsError:
+            raise
+        except OSError:  # The file system has no hard links.
+            with path.open('x', encoding='utf-8') as stream:
+                stream.write(data)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
 
 
-def replace_atomic(path, value):
-    """Atomically replace a JSON state file via a unique temporary file in the same directory."""
+class TaskBusy(ValueError):
+    """Another live process owns this task."""
+
+
+_held = threading.local()
+
+
+def _try_lock(stream):
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(stream):
+    if os.name == 'nt':
+        import msvcrt
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def task_lock(path):
+    """Exclusive OS lock, released by the system when its process dies (no stale locks). Re-entrant per thread."""
+    path = Path(path).resolve()
+    held = getattr(_held, 'paths', None)
+    if held is None:
+        held = _held.paths = set()
+    if path in held:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as stream:
+        if not _try_lock(stream):
+            raise TaskBusy(f'该任务正在由另一个进程处理，请等它结束后再继续：{path.name}')
+        held.add(path)
+        try:
+            yield
+        finally:
+            held.discard(path)
+            _unlock(stream)
+
+
+def lock_active(path):
+    """Read-only probe: does a live process hold this lock right now?"""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    with path.open('r+b') as stream:
+        if not _try_lock(stream):
+            return True
+        _unlock(stream)
+    return False
+
+
+def replace_atomic(path, value, *, durable=False):
+    """Atomically replace a JSON state file via a unique temporary file in the same directory.
+
+    ``durable`` also flushes to disk; use it before an external side effect that must not be repeated.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
@@ -51,6 +137,9 @@ def replace_atomic(path, value):
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(value, stream, ensure_ascii=False, indent=2)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
         os.replace(temporary, path)
     except Exception:
         temporary.unlink(missing_ok=True)
